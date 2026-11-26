@@ -1,0 +1,19 @@
+# Moodle MCP Server - Python dependencies
+# Install with:  pip install -r requirements.txt
+# Python 3.11+ required (MCP SDK requirement).
+# Note: tkinter (the GUI) is part of the stdlib but needs the system package
+#       python3-tk on Debian/Ubuntu (or the python3-tk equivalent) - it is not
+#       pip-installable.
+
+# Official MCP (Model Context Protocol) Python SDK - provides MCPServer and the
+# Streamable HTTP transport used by the server.
+mcp>=2.3.0
+
+# HTTP client used to talk to Moodle (dashboard, course pages, file downloads).
+requests>=2.32.0
+
+# HTML parsing for Moodle's dashboard/course pages.
+beautifulsoup4>=4.12.0
+
+# ASGI server that hosts the MCP endpoint (http://127.0.0.1:8765/mcp).
+uvicorn>=0.30.0
