@@ -25,12 +25,12 @@ Run the script:
 python moodle_mcp_server.py
 ```
 
-The small GUI window opens. In the cookie field, paste your `MoodleSession` cookie — either the full
-`MoodleSession=abc123` pair or just the raw value (`abc123`). Click **Paste from clipboard** to grab it
-from the clipboard, then click **Check** to verify the cookie against the Moodle dashboard.
+The small GUI window opens. Sign in with Microsoft in the temporary browser window to import your
+Moodle session automatically. Alternatively, paste your `MoodleSession` cookie — either the full
+`MoodleSession=abc123` pair or just the raw value (`abc123`). The session is checked automatically.
 
-Once the cookie is valid, click **Start server**. The server starts on `127.0.0.1:8765` and the
-endpoint is shown in the window:
+Once the cookie is valid, select a port from 8765-8775 (8765 by default) and click **Start server**.
+The endpoint is shown in the window; use **Copy endpoint** to copy it for your MCP client:
 
 ```
 http://127.0.0.1:8765/mcp
@@ -40,7 +40,8 @@ Any MCP client can now connect to that URL. Click **Stop server** (or close the 
 
 ### MCP tools
 
-The server exposes five tools to the connected AI agent:
+The server exposes course/file browsing, assignment, upload, and calendar tools to
+the connected AI agent:
 
 - `list_courses()` — list all Moodle courses visible to you (returns id + name). Call this first.
 - `list_course_sections(course_id)` — list the sections (folders) of a course.
@@ -51,9 +52,21 @@ The server exposes five tools to the connected AI agent:
 - `download_file(url, save_dir="", filename="")` — download a file to disk (a module link or a direct
   `pluginfile.php` URL both work). `save_dir` is created if it does not exist; defaults to the current
   working directory.
+- `get_calendar_events(start="", end="", courseid=None, eventtype=None, eventids=None, query=None)` —
+  find calendar events by date range and optional filters.
+- `create_calendar_event(...)`, `update_calendar_event(...)`, and `delete_calendar_event(eventid)` —
+  manage Moodle calendar events. Confirm with the user before deleting an event.
 
 A typical workflow for the agent: `list_courses` → `list_course_sections` → `list_section_files`
 → (optionally `list_folder_files`) → `download_file`.
+
+Calendar tools are part of the same Streamable HTTP MCP server at `http://127.0.0.1:8765/mcp`.
+Use the existing `list_courses()` tool to find course ids. Calendar tools and assignment uploads use
+the active Moodle session cookie and Moodle's normal permission checks; they do not require a
+web-service token or manually supplied session key. Moodle's session key is fetched automatically
+for requests that require it. Uploads save a draft only and never submit it for grading.
+Calendar date/time arguments require an ISO-8601 timezone offset and minute precision, for example
+`2026-11-27T14:00:00+01:00`. Calendar event repeats are weekly.
 
 ## Notes
 
