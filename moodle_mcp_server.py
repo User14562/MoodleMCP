@@ -2295,7 +2295,11 @@ class App:
         cookie_frame.pack(fill="x", padx=12)
         self.cookie_entry = tk.Entry(cookie_frame, textvariable=self.cookie_var, font=("TkDefaultFont", 10))
         self.cookie_entry.pack(side="left", fill="x", expand=True)
-        tk.Button(cookie_frame, text="Paste from clipboard", command=self._paste_cookie).pack(side="left", padx=6)
+        self.paste_cookie_btn = tk.Button(
+            cookie_frame,
+            text="Paste from clipboard",
+            command=self._paste_cookie)
+        self.paste_cookie_btn.pack(side="left", padx=6)
 
         sign_in_frame = tk.Frame(root)
         sign_in_frame.pack(fill="x", padx=12, pady=(4, 0))
@@ -2342,6 +2346,12 @@ class App:
         btn_frame.pack(fill="x", padx=12, pady=(0, 12))
         self.start_btn = tk.Button(btn_frame, text="Start server", command=self._toggle_server, state="disabled")
         self.start_btn.pack(side="left")
+        self.auto_start_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            btn_frame,
+            text="Auto start server",
+            variable=self.auto_start_var,
+            command=self._on_auto_start_change).pack(side="left", padx=(12, 0))
         self.network_btn = tk.Button(
             btn_frame,
             text="Enable network access",
@@ -2482,7 +2492,8 @@ class App:
             pass
 
     def _complete_browser_flow(self, cookie, error):
-        self.browser_login_btn.config(state="normal")
+        browser_state = "disabled" if self.server_thread is not None else "normal"
+        self.browser_login_btn.config(state=browser_state)
         if cookie:
             self.cookie_var.set(cookie)
         if error:
@@ -2517,6 +2528,7 @@ class App:
         if not State.cookie:
             self.status.config(text="No cookie set.", fg="#555")
             return
+        checked_cookie = State.cookie
         self.status.config(text="Checking cookie …", fg="#0366d6")
 
         def worker():
@@ -2524,13 +2536,13 @@ class App:
                 r = _get(f"{State.base_url}/my/")
                 text = BeautifulSoup(r.text, "html.parser").get_text(" ", strip=True)
                 who = _extract_logged_in_user(text)
+                if State.cookie != checked_cookie:
+                    return
                 State.logged_in_user = who
-                self.root.after(0, lambda: (
-                    self.status.config(text=f"Cookie valid — logged in as {who}", fg="#1a7f3b"),
-                    self.logged_in_label.config(text=f"Logged in as:  {who}" if who != "?" else "Logged in as:  ?"),
-                    self.start_btn.config(state="normal") if self.server_thread is None else None,
-                    self._log(f"Cookie check OK: logged in as {who}")))
+                self.root.after(0, lambda: self._cookie_check_succeeded(who))
             except RuntimeError as e:
+                if State.cookie != checked_cookie:
+                    return
                 State.logged_in_user = ""
                 self.root.after(0, lambda: (
                     self.status.config(text="Cookie not valid.", fg="#c62828"),
@@ -2538,6 +2550,8 @@ class App:
                     self.start_btn.config(state="disabled") if self.server_thread is None else None,
                     self._log("Cookie check failed: " + str(e))))
             except Exception as e:  # noqa: BLE001
+                if State.cookie != checked_cookie:
+                    return
                 State.logged_in_user = ""
                 self.root.after(0, lambda: (
                     self.status.config(text=f"Check error: {e}", fg="#c62828"),
@@ -2547,6 +2561,29 @@ class App:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _cookie_check_succeeded(self, who):
+        self.status.config(
+            text=f"Cookie valid — logged in as {who}",
+            fg="#1a7f3b")
+        self.logged_in_label.config(
+            text=f"Logged in as:  {who}" if who != "?" else "Logged in as:  ?")
+        if self.server_thread is None:
+            self.start_btn.config(state="normal")
+        self._log(f"Cookie check OK: logged in as {who}")
+        self._maybe_auto_start_server()
+
+    def _on_auto_start_change(self):
+        self._maybe_auto_start_server()
+
+    def _maybe_auto_start_server(self):
+        if (
+            self.auto_start_var.get()
+            and State.logged_in_user
+            and self.server_thread is None
+        ):
+            self._log("Auto start enabled; starting MCP server.")
+            self._start_server()
+
     def _start_server(self):
         if self.server_thread is not None:
             return
@@ -2554,6 +2591,8 @@ class App:
         bind_host = "0.0.0.0" if self.network_enabled else "127.0.0.1"
         display_host = self._lan_endpoint_ip() if self.network_enabled else bind_host
         self.start_btn.config(text="Stop server", state="normal")
+        self.paste_cookie_btn.config(state="disabled")
+        self.browser_login_btn.config(state="disabled")
         self.network_btn.config(state="normal")
         self.port_dropdown.config(state="disabled")
         self._log(f"Starting MCP server on {display_host}:{port} …")
@@ -2626,6 +2665,12 @@ class App:
         self.start_btn.config(
             text="Start server",
             state="normal" if State.logged_in_user else "disabled")
+        self.paste_cookie_btn.config(state="normal")
+        self.browser_login_btn.config(
+            state=(
+                "disabled"
+                if self.browser_login_thread and self.browser_login_thread.is_alive()
+                else "normal"))
         self.port_dropdown.config(state="readonly")
         self.port_label.config(text="—")
         self.url_label.config(text="MCP endpoint:  —")
@@ -2643,6 +2688,12 @@ class App:
         self.start_btn.config(
             text="Start server",
             state="normal" if State.logged_in_user else "disabled")
+        self.paste_cookie_btn.config(state="normal")
+        self.browser_login_btn.config(
+            state=(
+                "disabled"
+                if self.browser_login_thread and self.browser_login_thread.is_alive()
+                else "normal"))
         self.port_dropdown.config(state="readonly")
         self.port_label.config(text="—")
         self.url_label.config(text="MCP endpoint:  —")
