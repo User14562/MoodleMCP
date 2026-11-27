@@ -25,9 +25,12 @@ import threading
 import time
 import tkinter as tk
 import zipfile
+from datetime import datetime, time as datetime_time, timedelta, timezone
 from io import BytesIO
 from functools import wraps
-from urllib.parse import unquote, urljoin, urlparse
+from typing import Literal
+from typing_extensions import TypedDict
+from urllib.parse import unquote, urlencode, urljoin, urlparse
 from xml.etree import ElementTree
 from bs4 import BeautifulSoup
 
@@ -37,7 +40,6 @@ from bs4 import BeautifulSoup
 # ---------------------------------------------------------------------------
 class State:
     cookie = ""            # e.g. "MoodleSession=abc123"
-    webservice_token = ""
     base_url = "https://moodle-hnbk.de"
 
 
@@ -433,29 +435,6 @@ def parse_assignment_details(page_html: str, module_id: int) -> dict:
     }
 
 
-def _moodle_webservice_request(session, function: str, data: dict):
-    if not State.webservice_token:
-        raise RuntimeError(
-            "Set a Moodle web-service token in the server window to use upload tools."
-        )
-    payload = {
-        "wstoken": State.webservice_token,
-        "wsfunction": function,
-        "moodlewsrestformat": "json",
-    }
-    payload.update(data)
-    response = session.post(
-        f"{State.base_url}/webservice/rest/server.php",
-        data=payload,
-        timeout=60,
-    )
-    response.raise_for_status()
-    result = response.json()
-    if isinstance(result, dict) and (result.get("exception") or result.get("errorcode")):
-        raise RuntimeError(result.get("message", "Moodle web-service request failed."))
-    return result
-
-
 def _download_moodle_bytes(url: str, max_bytes: int = 25_000_000):
     session = _session()
     response = _get_moodle(session, url, stream=True, timeout=60)
@@ -636,6 +615,1109 @@ def extract_section_files(html: str, section_id) -> list:
     raise RuntimeError(f"Section {section_id} not found in this course.")
 
 
+_CALENDAR_ISO_WITH_OFFSET = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T.+(?:Z|[+-]\d{2}:\d{2})$")
+_CALENDAR_MAX_EVENTS = 50
+
+
+class MoodleError(Exception):
+    def __init__(self, function: str, code: str, message: str):
+        self.function = function
+        self.code = code
+        self.message = message
+        super().__init__(f"{function} failed ({code}): {message}")
+
+
+class ToolValidationError(ValueError):
+    def __init__(self, parameter: str, message: str):
+        self.parameter = parameter
+        super().__init__(message)
+
+
+class RepeatSpec(TypedDict):
+    repeats: int
+    period_minutes: int
+
+
+def parse_iso_datetime(value: str, parameter: str = "time") -> datetime:
+    """Parse an ISO-8601 datetime only when it explicitly includes an offset."""
+    if not isinstance(value, str) or not _CALENDAR_ISO_WITH_OFFSET.fullmatch(value):
+        raise ToolValidationError(
+            parameter,
+            "Must be an ISO-8601 datetime with a timezone offset, "
+            "for example 2026-11-27T14:00:00+01:00.",
+        )
+    normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise ToolValidationError(parameter, "Invalid ISO-8601 datetime.") from exc
+    if parsed.utcoffset() is None:
+        raise ToolValidationError(parameter, "A timezone offset is required.")
+    return parsed
+
+
+def _local_midnight_today() -> datetime:
+    local_date = datetime.now().astimezone().date()
+    return datetime.combine(local_date, datetime_time.min).astimezone()
+
+
+def _calendar_timestamp(value: str, parameter: str) -> int:
+    return int(parse_iso_datetime(value, parameter).timestamp())
+
+
+def _calendar_form_timestamp(value: str, parameter: str) -> int:
+    parsed = parse_iso_datetime(value, parameter)
+    if parsed.second or parsed.microsecond:
+        raise ToolValidationError(
+            parameter,
+            "Moodle calendar forms support minute precision only.",
+        )
+    return int(parsed.timestamp())
+
+
+def _extract_sesskey(page: str) -> str:
+    config = re.search(r"\bM\.cfg\s*=\s*(\{.*?\})\s*;", page, re.S)
+    if config:
+        try:
+            values = json.loads(config.group(1))
+        except json.JSONDecodeError:
+            values = None
+        if isinstance(values, dict) and isinstance(values.get("sesskey"), str):
+            return values["sesskey"]
+
+    assignment = re.search(
+        r'\bM\.cfg\.sesskey\s*=\s*("(?:\\.|[^"\\])*")', page
+    )
+    if assignment:
+        try:
+            value = json.loads(assignment.group(1))
+        except json.JSONDecodeError:
+            value = ""
+        if isinstance(value, str) and value:
+            return value
+
+    raise MoodleError(
+        "moodle_session",
+        "missing_sesskey",
+        "Could not read Moodle's session key. Refresh the Moodle session cookie.",
+    )
+
+
+def _find_moodle_form(soup, required_field: str | None = None):
+    forms = soup.find_all("form")
+    if required_field:
+        form = next(
+            (
+                item for item in forms
+                if item.find(attrs={"name": required_field}) is not None
+            ),
+            None,
+        )
+        if form is not None:
+            return form
+        return None
+
+    form = soup.find("form", class_="mform")
+    if form is not None:
+        return form
+    return next(
+        (
+            item for item in forms
+            if str(item.get("id", "")).startswith("mform")
+        ),
+        None,
+    )
+
+
+def _moodle_form_values(
+    page: str,
+    required_field: str | None = None,
+    form_description: str = "a calendar event form",
+    function: str = "calendar_event_form",
+) -> tuple[str, dict[str, str | list[str]]]:
+    soup = BeautifulSoup(page, "html.parser")
+    form = _find_moodle_form(soup, required_field)
+    if form is None:
+        raise MoodleError(
+            function,
+            "invalid_response",
+            f"Moodle did not return {form_description}.",
+        )
+
+    values: dict[str, str | list[str]] = {}
+    for element in form.find_all(["input", "select", "textarea"]):
+        name = element.get("name")
+        if not name or element.has_attr("disabled"):
+            continue
+
+        if element.name == "textarea":
+            selected_values = [element.get_text()]
+        elif element.name == "select":
+            options = element.find_all("option")
+            selected = [option for option in options if option.has_attr("selected")]
+            if not selected and not element.has_attr("multiple"):
+                selected = [option for option in options if not option.has_attr("disabled")][:1]
+            selected_values = [
+                str(option.get("value", option.get_text())) for option in selected
+            ]
+        else:
+            input_type = str(element.get("type", "text")).lower()
+            if input_type in ("submit", "button", "image", "reset", "file"):
+                continue
+            if input_type in ("checkbox", "radio") and not element.has_attr("checked"):
+                continue
+            selected_values = [str(element.get("value", ""))]
+
+        if not selected_values:
+            continue
+        if name in values:
+            existing = values[name]
+            if not isinstance(existing, list):
+                existing = [existing]
+            values[name] = existing + selected_values
+        else:
+            values[name] = (
+                selected_values
+                if element.name == "select" and element.has_attr("multiple")
+                else selected_values[0]
+            )
+    return str(form.get("action", "")), values
+
+
+def _moodle_form_submitter(page: str, required_field: str) -> tuple[str, str]:
+    soup = BeautifulSoup(page, "html.parser")
+    form = _find_moodle_form(soup, required_field)
+    if form is not None:
+        submitters = []
+        for element in form.find_all(["input", "button"]):
+            name = element.get("name")
+            default_type = "submit" if element.name == "button" else "text"
+            element_type = str(element.get("type", default_type)).lower()
+            if not name or element_type not in ("submit", "image"):
+                continue
+            value = str(element.get("value", element.get_text(" ", strip=True)))
+            if "cancel" in name.lower() or "cancel" in value.lower():
+                continue
+            submitters.append((str(name), value))
+        preferred = next(
+            (item for item in submitters if item[0] == "submitbutton"),
+            None,
+        )
+        if preferred:
+            return preferred
+        if submitters:
+            return submitters[0]
+    raise MoodleError(
+        "assignment_submission_form",
+        "invalid_response",
+        "Moodle's assignment form did not include a save button.",
+    )
+
+
+def _find_upload_repository_id(value) -> int | None:
+    if isinstance(value, dict):
+        repository_type = str(value.get("type", "")).lower()
+        repository_id = value.get("id", value.get("repo_id"))
+        if repository_type == "upload" and str(repository_id).isdigit():
+            return int(repository_id)
+        for nested in value.values():
+            repository_id = _find_upload_repository_id(nested)
+            if repository_id is not None:
+                return repository_id
+    elif isinstance(value, list):
+        for nested in value:
+            repository_id = _find_upload_repository_id(nested)
+            if repository_id is not None:
+                return repository_id
+    return None
+
+
+def _find_filemanager_config(page: str) -> tuple[dict, int]:
+    soup = BeautifulSoup(page, "html.parser")
+    decoder = json.JSONDecoder()
+    pattern = re.compile(r"M\.form_filemanager\.init\s*\(\s*Y\s*,\s*")
+    for script in soup.find_all("script"):
+        contents = script.string or script.get_text()
+        for match in pattern.finditer(contents):
+            try:
+                options, _ = decoder.raw_decode(contents, match.end())
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(options, dict):
+                continue
+            repository_id = _find_upload_repository_id(options.get("filepicker"))
+            if repository_id is not None:
+                return options, repository_id
+    raise MoodleError(
+        "assignment_submission_form",
+        "upload_repository_unavailable",
+        "Moodle did not expose an Upload files repository for this assignment.",
+    )
+
+
+def _moodle_context_id(page: str, options: dict) -> int:
+    contexts = [options.get("context")]
+    filepicker = options.get("filepicker")
+    if isinstance(filepicker, dict):
+        contexts.append(filepicker.get("context"))
+    for context in contexts:
+        if isinstance(context, dict) and str(context.get("id", "")).isdigit():
+            return int(context["id"])
+
+    soup = BeautifulSoup(page, "html.parser")
+    body = soup.body
+    context_id = body.get("data-contextid", "") if body else ""
+    if str(context_id).isdigit():
+        return int(context_id)
+    raise MoodleError(
+        "assignment_submission_form",
+        "missing_context",
+        "Could not identify the Moodle assignment context for the upload.",
+    )
+
+
+def _assignment_draft_request(session, sesskey: str, data: dict) -> object:
+    payload = {key: value for key, value in data.items() if key != "action"}
+    payload["sesskey"] = sesskey
+    response = session.post(
+        _same_origin_url(f"{State.base_url}/repository/draftfiles_ajax.php"),
+        params={"action": data["action"]},
+        data=payload,
+        timeout=30,
+        allow_redirects=False,
+    )
+    if response.status_code in (301, 302, 303, 307, 308):
+        location = response.headers.get("Location", "")
+        if "login/index.php" in location or "/auth/" in location:
+            raise RuntimeError(
+                "The Moodle session has expired. Update the session cookie in the server window."
+            )
+        raise RuntimeError("Moodle redirected the assignment draft-file request.")
+    if response.status_code == 401:
+        raise RuntimeError(
+            "The Moodle session has expired. Update the session cookie in the server window."
+        )
+    if response.status_code >= 400:
+        raise RuntimeError(
+            f"Moodle rejected the assignment draft-file request (HTTP {response.status_code})."
+        )
+    try:
+        result = response.json()
+    except ValueError as exc:
+        raise RuntimeError("Moodle returned an unexpected draft-file response.") from exc
+    if isinstance(result, dict) and result.get("error"):
+        raise RuntimeError(str(result["error"]))
+    return result
+
+
+def _clear_assignment_draft_files(
+    session, draft_item_id: int, sesskey: str
+) -> None:
+    pending_paths = ["/"]
+    visited_paths = set()
+    files = []
+    while pending_paths:
+        filepath = pending_paths.pop()
+        if filepath in visited_paths:
+            continue
+        visited_paths.add(filepath)
+        result = _assignment_draft_request(
+            session,
+            sesskey,
+            {
+                "action": "list",
+                "itemid": draft_item_id,
+                "filepath": filepath,
+            },
+        )
+        if not isinstance(result, dict) or not isinstance(result.get("list"), list):
+            raise RuntimeError("Moodle returned an unexpected assignment draft-file list.")
+        for item in result["list"]:
+            if not isinstance(item, dict):
+                continue
+            item_path = str(item.get("filepath", filepath))
+            filename = str(item.get("filename", ""))
+            if item.get("type") == "folder":
+                if item_path == filepath and filename and filename != ".":
+                    item_path = f"{filepath.rstrip('/')}/{filename}/"
+                if item_path not in visited_paths:
+                    pending_paths.append(item_path)
+            elif filename and filename != ".":
+                files.append((item_path, filename))
+
+    for filepath, filename in files:
+        result = _assignment_draft_request(
+            session,
+            sesskey,
+            {
+                "action": "delete",
+                "itemid": draft_item_id,
+                "filepath": filepath,
+                "filename": filename,
+            },
+        )
+        if not result:
+            raise RuntimeError(
+                f"Moodle could not remove the existing draft file {filename!r}."
+            )
+
+
+def _set_form_value(
+    values: dict[str, str | list[str]], name: str, value: str | int
+) -> None:
+    values[name] = str(value)
+
+
+def _set_form_datetime(
+    values: dict[str, str | list[str]], prefix: str, parts: dict
+) -> None:
+    for field in ("year", "month", "day", "hour", "minute"):
+        _set_form_value(values, f"{prefix}[{field}]", parts[field])
+
+
+def _calendar_months(start_ts: int, end_ts: int) -> list[tuple[int, int]]:
+    start = datetime.fromtimestamp(start_ts, timezone.utc)
+    end = datetime.fromtimestamp(end_ts, timezone.utc)
+    first_month = start.year * 12 + start.month - 1 - 1
+    last_month = end.year * 12 + end.month - 1 + 1
+    return [
+        (index // 12, index % 12 + 1)
+        for index in range(first_month, last_month + 1)
+    ]
+
+
+def _events_from_month_view(result: object) -> list[dict]:
+    if not isinstance(result, dict) or not isinstance(result.get("weeks"), list):
+        raise MoodleError(
+            "core_calendar_get_calendar_monthly_view",
+            "invalid_response",
+            "Moodle returned an unexpected calendar month response.",
+        )
+
+    events = []
+    for week in result["weeks"]:
+        if not isinstance(week, dict) or not isinstance(week.get("days"), list):
+            raise MoodleError(
+                "core_calendar_get_calendar_monthly_view",
+                "invalid_response",
+                "Moodle returned an unexpected calendar week response.",
+            )
+        for day in week["days"]:
+            if not isinstance(day, dict) or not isinstance(day.get("events"), list):
+                raise MoodleError(
+                    "core_calendar_get_calendar_monthly_view",
+                    "invalid_response",
+                    "Moodle returned an unexpected calendar day response.",
+                )
+            events.extend(
+                event for event in day["events"] if isinstance(event, dict)
+            )
+    return events
+
+
+def _iso_from_timestamp(value) -> str:
+    try:
+        return datetime.fromtimestamp(int(value), timezone.utc).astimezone().isoformat()
+    except (TypeError, ValueError, OverflowError, OSError) as exc:
+        raise MoodleError(
+            "core_calendar_get_calendar_events",
+            "invalid_response",
+            "Moodle returned an invalid event timestamp.",
+        ) from exc
+
+
+class MoodleClient:
+    """Moodle calendar client that uses the authenticated browser session."""
+
+    def __init__(self, base_url: str | None = None):
+        self.base_url = base_url
+
+    def _base_url(self) -> str:
+        return (self.base_url or State.base_url).rstrip("/")
+
+    def _session(self, function: str):
+        if not State.cookie:
+            raise MoodleError(
+                function,
+                "missing_session",
+                "Sign in to Moodle or enter a valid Moodle session cookie first.",
+            )
+        return _session()
+
+    def _get_page(self, session, path: str, function: str, params=None):
+        import requests
+
+        try:
+            response = session.get(
+                f"{self._base_url()}{path}",
+                params=params,
+                timeout=15,
+                allow_redirects=False,
+            )
+        except requests.exceptions.RequestException as exc:
+            raise MoodleError(
+                function, "connection_error", "Could not connect to Moodle."
+            ) from exc
+
+        if response.status_code in (301, 302, 303, 307, 308):
+            location = response.headers.get("Location", "")
+            code = (
+                "not_authenticated"
+                if "login/index.php" in location or "/auth/" in location
+                else "unexpected_redirect"
+            )
+            message = (
+                "The Moodle session has expired. Update the session cookie in the server window."
+                if code == "not_authenticated"
+                else "Moodle redirected the request instead of returning the requested page."
+            )
+            raise MoodleError(function, code, message)
+        if response.status_code == 401 or "login/index.php" in response.url:
+            raise MoodleError(
+                function,
+                "not_authenticated",
+                "The Moodle session has expired. Update the session cookie in the server window.",
+            )
+        if response.status_code >= 400:
+            raise MoodleError(
+                function,
+                f"http_{response.status_code}",
+                "Moodle rejected the calendar request.",
+            )
+        return response
+
+    def _ajax_call(self, session, sesskey: str, wsfunction: str, args: dict) -> object:
+        import requests
+
+        _LOGGER.info("Moodle calendar AJAX request %s", wsfunction)
+        try:
+            response = session.post(
+                f"{self._base_url()}/lib/ajax/service.php",
+                params={"sesskey": sesskey},
+                json=[{"index": 0, "methodname": wsfunction, "args": args}],
+                headers={"Content-Type": "application/json"},
+                timeout=15,
+                allow_redirects=False,
+            )
+        except requests.exceptions.RequestException as exc:
+            raise MoodleError(
+                wsfunction, "connection_error", "Could not connect to Moodle."
+            ) from exc
+
+        if response.status_code in (301, 302, 303, 307, 308):
+            raise MoodleError(
+                wsfunction,
+                "not_authenticated",
+                "Moodle rejected the session-based calendar request.",
+            )
+        if response.status_code == 401:
+            raise MoodleError(
+                wsfunction,
+                "not_authenticated",
+                "The Moodle session has expired. Update the session cookie in the server window.",
+            )
+        if response.status_code >= 400:
+            raise MoodleError(
+                wsfunction,
+                f"http_{response.status_code}",
+                "Moodle rejected the calendar request.",
+            )
+        try:
+            result = response.json()
+        except ValueError as exc:
+            raise MoodleError(
+                wsfunction, "invalid_response", "Moodle did not return valid JSON."
+            ) from exc
+
+        if not isinstance(result, list) or not result or not isinstance(result[0], dict):
+            raise MoodleError(
+                wsfunction,
+                "invalid_response",
+                "Moodle returned an unexpected AJAX response.",
+            )
+        item = result[0]
+        if item.get("error"):
+            details = item.get("data")
+            details = details if isinstance(details, dict) else {}
+            raise MoodleError(
+                wsfunction,
+                str(item.get("errorcode") or details.get("errorcode") or "moodle_error"),
+                str(
+                    item.get("message")
+                    or details.get("message")
+                    or item.get("exception")
+                    or "Moodle rejected the calendar request."
+                ),
+            )
+        return item.get("data")
+
+    def moodle_call(self, wsfunction: str, args: dict) -> object:
+        session = self._session(wsfunction)
+        page = self._get_page(session, "/my/", wsfunction)
+        sesskey = _extract_sesskey(page.text)
+        return self._ajax_call(session, sesskey, wsfunction, args)
+
+    def submit_event_form(
+        self,
+        action: str,
+        changes: dict[str, str | int],
+        eventid: int | None = None,
+        timestart: int | None = None,
+        courseid: int | None = None,
+    ) -> int | None:
+        import requests
+
+        function = "calendar_event_form"
+        session = self._session(function)
+        query: dict[str, str | int] = {"action": action}
+        if eventid is not None:
+            query["id"] = eventid
+        if courseid is not None:
+            query["course"] = courseid
+        if timestart is not None and action == "new":
+            query["time"] = timestart
+        form_page = self._get_page(
+            session, "/calendar/event.php", function, params=query
+        )
+        form_action, values = _moodle_form_values(form_page.text)
+        if "sesskey" not in values:
+            raise MoodleError(
+                function,
+                "invalid_response",
+                "Moodle's calendar form did not contain its session key.",
+            )
+
+        if timestart is not None:
+            parts = self._calendar_form_datetime(timestart)
+            _set_form_datetime(values, "timestart", parts)
+
+        for key, value in changes.items():
+            if value is not None:
+                _set_form_value(values, key, value)
+        if "repeateditall" in values:
+            _set_form_value(values, "repeateditall", 0)
+        if values.get("duration") in ("0", "2"):
+            for key in list(values):
+                if key.startswith("timedurationuntil[") or (
+                    values.get("duration") == "0" and key == "timedurationminutes"
+                ):
+                    values.pop(key)
+
+        form_url = (
+            urljoin(form_page.url, form_action)
+            if form_action
+            else form_page.url
+        )
+        expected = urlparse(self._base_url())
+        actual = urlparse(form_url)
+        if (
+            actual.scheme != expected.scheme
+            or actual.netloc.lower() != expected.netloc.lower()
+            or not actual.path.endswith("/calendar/event.php")
+        ):
+            raise MoodleError(
+                function,
+                "invalid_response",
+                "Moodle returned an unexpected calendar form destination.",
+            )
+        if not actual.query:
+            form_url = f"{form_url}?{urlencode(query)}"
+
+        _LOGGER.info("Submitting Moodle calendar event form (%s)", action)
+        try:
+            response = session.post(
+                form_url,
+                data=values,
+                timeout=15,
+                allow_redirects=False,
+            )
+        except requests.exceptions.RequestException as exc:
+            raise MoodleError(
+                function, "connection_error", "Could not connect to Moodle."
+            ) from exc
+
+        if response.status_code in (301, 302, 303, 307, 308):
+            location = response.headers.get("Location", "")
+            if "login/index.php" in location or "/auth/" in location:
+                raise MoodleError(
+                    function,
+                    "not_authenticated",
+                    "The Moodle session has expired. Update the session cookie in the server window.",
+                )
+            redirect_url = urljoin(form_url, location)
+            redirect = urlparse(redirect_url)
+            if (
+                redirect.scheme != expected.scheme
+                or redirect.netloc.lower() != expected.netloc.lower()
+            ):
+                raise MoodleError(
+                    function,
+                    "invalid_response",
+                    "Moodle returned an unexpected calendar form redirect.",
+                )
+            event_match = re.search(r"(?:^|&)event_(\d+)", redirect.fragment)
+            return int(event_match.group(1)) if event_match else None
+        if response.status_code == 401 or "login/index.php" in response.url:
+            raise MoodleError(
+                function,
+                "not_authenticated",
+                "The Moodle session has expired. Update the session cookie in the server window.",
+            )
+        if response.status_code >= 400:
+            raise MoodleError(
+                function,
+                f"http_{response.status_code}",
+                "Moodle rejected the calendar form submission.",
+            )
+
+        page = BeautifulSoup(response.text, "html.parser")
+        errors = [
+            item.get_text(" ", strip=True)
+            for item in page.select(".error, .form-error, [role='alert']")
+            if item.get_text(" ", strip=True)
+        ]
+        raise MoodleError(
+            function,
+            "validation_error",
+            "; ".join(dict.fromkeys(errors))
+            or "Moodle did not confirm the calendar event form submission.",
+        )
+
+    def _calendar_form_datetime(self, timestamp: int) -> dict[str, int]:
+        candidate = datetime.fromtimestamp(timestamp, timezone.utc).replace(tzinfo=None)
+        for _ in range(4):
+            result = self.moodle_call(
+                "core_calendar_get_timestamps",
+                {
+                    "data": [
+                        {
+                            "key": "calendar-event",
+                            "year": candidate.year,
+                            "month": candidate.month,
+                            "day": candidate.day,
+                            "hour": candidate.hour,
+                            "minute": candidate.minute,
+                        }
+                    ]
+                },
+            )
+            if not isinstance(result, dict) or not isinstance(result.get("timestamps"), list):
+                raise MoodleError(
+                    "core_calendar_get_timestamps",
+                    "invalid_response",
+                    "Moodle returned an unexpected date/time conversion response.",
+                )
+            converted = next(
+                (
+                    item.get("timestamp")
+                    for item in result["timestamps"]
+                    if isinstance(item, dict) and item.get("key") == "calendar-event"
+                ),
+                None,
+            )
+            if isinstance(converted, bool) or not isinstance(converted, int):
+                raise MoodleError(
+                    "core_calendar_get_timestamps",
+                    "invalid_response",
+                    "Moodle did not return a converted event time.",
+                )
+            if converted == timestamp:
+                return {
+                    "year": candidate.year,
+                    "month": candidate.month,
+                    "day": candidate.day,
+                    "hour": candidate.hour,
+                    "minute": candidate.minute,
+                }
+            candidate += timedelta(seconds=timestamp - converted)
+        raise MoodleError(
+            "calendar_event_form",
+            "timezone_conversion_failed",
+            "Could not map the requested time to Moodle's calendar timezone.",
+        )
+
+
+def _output_event(event: dict) -> dict:
+    start = event.get("timestart")
+    modified = event.get("timemodified")
+    try:
+        duration_minutes = int(event.get("duration", event.get("timeduration", 0))) // 60
+    except (TypeError, ValueError) as exc:
+        raise MoodleError(
+            "core_calendar_get_calendar_events",
+            "invalid_response",
+            "Moodle returned an invalid event duration.",
+        ) from exc
+    return {
+        "id": event.get("id"),
+        "name": event.get("name", ""),
+        "description": event.get("description", ""),
+        "timestart": _iso_from_timestamp(start) if start is not None else None,
+        "duration_minutes": duration_minutes,
+        "eventtype": event.get("eventtype"),
+        "courseid": _event_courseid(event),
+        "timemodified": _iso_from_timestamp(modified) if modified is not None else None,
+    }
+
+
+def _event_courseid(event: dict) -> int | None:
+    courseid = event.get("courseid")
+    course = event.get("course")
+    if courseid is None and isinstance(course, dict):
+        courseid = course.get("id")
+    if courseid is None and event.get("eventtype") == "site":
+        courseid = 1
+    try:
+        return int(courseid) if courseid is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _calendar_tool_error(tool_name: str, error: Exception) -> dict:
+    if isinstance(error, ToolValidationError):
+        details = {
+            "tool": tool_name,
+            "parameter": error.parameter,
+            "message": str(error),
+        }
+    elif isinstance(error, MoodleError):
+        details = {
+            "tool": tool_name,
+            "wsfunction": error.function,
+            "errorcode": error.code,
+            "message": error.message,
+        }
+    else:
+        _LOGGER.exception("Unexpected error in %s", tool_name, exc_info=error)
+        details = {
+            "tool": tool_name,
+            "code": "internal_error",
+            "message": str(error) or "The operation failed.",
+        }
+    return {"error": details}
+
+
+def _positive_integer(value, parameter: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ToolValidationError(parameter, "Must be a positive integer.")
+    return value
+
+
+def _register_calendar_tools(server, client=None) -> None:
+    """Register calendar tools; list_courses is shared with the main server."""
+    if client is None:
+        client = MoodleClient()
+
+    @server.tool()
+    @_logged_tool("get_calendar_events")
+    def get_calendar_events(
+        start: str | None = None,
+        end: str | None = None,
+        courseid: int | None = None,
+        eventtype: Literal["user", "course", "site"] | None = None,
+        eventids: list[int] | None = None,
+        query: str | None = None,
+    ) -> dict:
+        """Get calendar events in a time range, optionally filtering by course, type,
+        ids, or a case-insensitive text match. Times must be ISO-8601 with an offset;
+        omitted dates default to local midnight today through 30 days later."""
+        try:
+            start_value = start if start is not None else _local_midnight_today().isoformat()
+            start_ts = _calendar_timestamp(start_value, "start")
+            end_ts = (
+                start_ts + 30 * 24 * 60 * 60
+                if end is None
+                else _calendar_timestamp(end, "end")
+            )
+            if end_ts <= start_ts:
+                raise ToolValidationError("end", "Must be later than start.")
+            if eventtype not in (None, "user", "course", "site"):
+                raise ToolValidationError("eventtype", "Must be user, course, or site.")
+            if courseid is not None:
+                _positive_integer(courseid, "courseid")
+            if eventids is not None and any(
+                isinstance(item, bool) or not isinstance(item, int) or item <= 0
+                for item in eventids
+            ):
+                raise ToolValidationError(
+                    "eventids", "All event ids must be positive integers."
+                )
+
+            if eventids is not None:
+                events = []
+                for eventid in eventids:
+                    result = client.moodle_call(
+                        "core_calendar_get_calendar_event_by_id",
+                        {"eventid": eventid},
+                    )
+                    event = result.get("event") if isinstance(result, dict) else None
+                    if not isinstance(event, dict):
+                        raise MoodleError(
+                            "core_calendar_get_calendar_event_by_id",
+                            "invalid_response",
+                            "Moodle did not return the requested calendar event.",
+                        )
+                    events.append(event)
+            else:
+                events_by_id = {}
+                for year, month in _calendar_months(start_ts, end_ts):
+                    result = client.moodle_call(
+                        "core_calendar_get_calendar_monthly_view",
+                        {
+                            "year": year,
+                            "month": month,
+                            "courseid": courseid or 1,
+                            "categoryid": None,
+                            "includenavigation": False,
+                            "mini": False,
+                            "day": 1,
+                            "view": "month",
+                        },
+                    )
+                    for event in _events_from_month_view(result):
+                        eventid = event.get("id")
+                        if eventid is None:
+                            raise MoodleError(
+                                "core_calendar_get_calendar_monthly_view",
+                                "invalid_response",
+                                "Moodle returned a calendar event without an id.",
+                            )
+                        events_by_id.setdefault(eventid, event)
+                events = list(events_by_id.values())
+
+                ranged_events = []
+                for event in events:
+                    try:
+                        event_start = int(event["timestart"])
+                        event_duration = int(event.get("timeduration", 0))
+                        if event_duration < 0:
+                            raise ValueError("negative event duration")
+                    except (KeyError, TypeError, ValueError) as exc:
+                        raise MoodleError(
+                            "core_calendar_get_calendar_monthly_view",
+                            "invalid_response",
+                            "Moodle returned an event with an invalid time or duration.",
+                        ) from exc
+                    if event_start <= end_ts and event_start + event_duration >= start_ts:
+                        ranged_events.append(event)
+                events = ranged_events
+
+            if eventtype is not None:
+                events = [event for event in events if event.get("eventtype") == eventtype]
+            if courseid is not None:
+                events = [event for event in events if _event_courseid(event) == courseid]
+            if eventids is not None:
+                requested_ids = set(eventids)
+                events = [event for event in events if event.get("id") in requested_ids]
+            if query:
+                needle = query.casefold()
+                events = [
+                    event for event in events
+                    if needle in str(event.get("name", "")).casefold()
+                    or needle in str(event.get("description", "")).casefold()
+                ]
+            events.sort(key=lambda event: int(event.get("timestart", 0)))
+            total = len(events)
+            selected = events[:_CALENDAR_MAX_EVENTS]
+            return {
+                "total_matching": total,
+                "returned_count": len(selected),
+                "truncated": total > _CALENDAR_MAX_EVENTS,
+                "events": [_output_event(event) for event in selected],
+            }
+        except Exception as exc:
+            return _calendar_tool_error("get_calendar_events", exc)
+
+    @server.tool()
+    @_logged_tool("create_calendar_event")
+    def create_calendar_event(
+        name: str,
+        timestart: str,
+        eventtype: Literal["user", "course", "group"],
+        description: str = "",
+        duration_minutes: int = 0,
+        courseid: int | None = None,
+        groupid: int | None = None,
+        repeat: RepeatSpec | None = None,
+    ) -> dict:
+        """Create a user, course, or group event. Use list_courses for course ids.
+        Course/group events require courseid; group events also require groupid.
+        User events forbid both. timestart must be ISO-8601 with an explicit timezone offset
+        and minute precision. Moodle's calendar form supports weekly repeats only."""
+        try:
+            if not isinstance(name, str) or not name.strip():
+                raise ToolValidationError("name", "Must not be empty.")
+            start_ts = _calendar_form_timestamp(timestart, "timestart")
+            if eventtype not in ("user", "course", "group"):
+                raise ToolValidationError("eventtype", "Must be user, course, or group.")
+            if eventtype in ("course", "group") and courseid is None:
+                raise ToolValidationError("courseid", "Required for course and group events.")
+            if eventtype == "user" and courseid is not None:
+                raise ToolValidationError("courseid", "Not allowed for user events.")
+            if eventtype == "group" and groupid is None:
+                raise ToolValidationError("groupid", "Required for group events.")
+            if eventtype != "group" and groupid is not None:
+                raise ToolValidationError("groupid", "Only allowed for group events.")
+            if courseid is not None:
+                _positive_integer(courseid, "courseid")
+            if groupid is not None:
+                _positive_integer(groupid, "groupid")
+            if (
+                isinstance(duration_minutes, bool)
+                or not isinstance(duration_minutes, int)
+                or duration_minutes < 0
+            ):
+                raise ToolValidationError(
+                    "duration_minutes", "Must be a non-negative integer."
+                )
+
+            changes: dict[str, str | int] = {
+                "name": name.strip(),
+                "description[text]": description or "",
+                "eventtype": eventtype,
+                "courseid": courseid or 0,
+                "duration": 2 if duration_minutes else 0,
+            }
+            if duration_minutes:
+                changes["timedurationminutes"] = duration_minutes
+            if eventtype == "group":
+                changes["groupid"] = groupid
+            if repeat is not None:
+                if not isinstance(repeat, dict):
+                    raise ToolValidationError("repeat", "Must be an object.")
+                repeats = repeat.get("repeats")
+                period_minutes = repeat.get("period_minutes")
+                if isinstance(repeats, bool) or not isinstance(repeats, int) or repeats < 1:
+                    raise ToolValidationError(
+                        "repeat.repeats", "Must be an integer of at least 1."
+                    )
+                if (
+                    isinstance(period_minutes, bool)
+                    or not isinstance(period_minutes, int)
+                    or period_minutes < 1
+                ):
+                    raise ToolValidationError(
+                        "repeat.period_minutes", "Must be an integer of at least 1."
+                    )
+                if period_minutes != 7 * 24 * 60:
+                    raise ToolValidationError(
+                        "repeat.period_minutes",
+                        "Moodle's calendar form supports weekly repeats only.",
+                    )
+                changes["repeat"] = 1
+                changes["repeats"] = repeats
+
+            created_id = client.submit_event_form(
+                "new",
+                changes,
+                timestart=start_ts,
+                courseid=courseid if eventtype in ("course", "group") else None,
+            )
+            if created_id is None:
+                raise MoodleError(
+                    "calendar_event_form",
+                    "invalid_response",
+                    "Moodle did not return the id of the created event.",
+                )
+            result = client.moodle_call(
+                "core_calendar_get_calendar_event_by_id",
+                {"eventid": created_id},
+            )
+            created = result.get("event") if isinstance(result, dict) else None
+            if not isinstance(created, dict):
+                raise MoodleError(
+                    "core_calendar_get_calendar_event_by_id",
+                    "invalid_response",
+                    "Moodle did not return the created calendar event.",
+                )
+            return _output_event(created)
+        except Exception as exc:
+            return _calendar_tool_error("create_calendar_event", exc)
+
+    @server.tool()
+    @_logged_tool("update_calendar_event")
+    def update_calendar_event(
+        eventid: int,
+        name: str | None = None,
+        description: str | None = None,
+        timestart: str | None = None,
+        duration_minutes: int | None = None,
+    ) -> dict:
+        """Update supplied fields on an existing event. Omitted values remain unchanged.
+        timestart must include an ISO-8601 timezone offset and minute precision."""
+        try:
+            _positive_integer(eventid, "eventid")
+            supplied = {
+                "name": name,
+                "description": description,
+                "timestart": timestart,
+                "duration_minutes": duration_minutes,
+            }
+            if all(value is None for value in supplied.values()):
+                raise ToolValidationError("fields", "Provide at least one field to update.")
+            changes: dict[str, str | int] = {}
+            if name is not None:
+                if not name.strip():
+                    raise ToolValidationError("name", "Must not be empty.")
+                changes["name"] = name.strip()
+            if description is not None:
+                changes["description[text]"] = description
+            start_ts = (
+                _calendar_form_timestamp(timestart, "timestart")
+                if timestart is not None
+                else None
+            )
+            if duration_minutes is not None:
+                if (
+                    isinstance(duration_minutes, bool)
+                    or not isinstance(duration_minutes, int)
+                    or duration_minutes < 0
+                ):
+                    raise ToolValidationError(
+                        "duration_minutes", "Must be a non-negative integer."
+                    )
+                changes["duration"] = 2 if duration_minutes else 0
+                if duration_minutes:
+                    changes["timedurationminutes"] = duration_minutes
+            result = client.moodle_call(
+                "core_calendar_get_calendar_event_by_id",
+                {"eventid": eventid},
+            )
+            event = result.get("event") if isinstance(result, dict) else None
+            if not isinstance(event, dict):
+                raise MoodleError(
+                    "core_calendar_get_calendar_event_by_id",
+                    "invalid_response",
+                    "Moodle did not return the calendar event to update.",
+                )
+            client.submit_event_form(
+                "edit",
+                changes,
+                eventid=eventid,
+                timestart=start_ts,
+                courseid=_event_courseid(event) or 1,
+            )
+            return {"updated": True, "eventid": eventid}
+        except Exception as exc:
+            return _calendar_tool_error("update_calendar_event", exc)
+
+    @server.tool()
+    @_logged_tool("delete_calendar_event")
+    def delete_calendar_event(eventid: int) -> dict:
+        """Permanently delete an event. Confirm the deletion with the user before calling.
+        Moodle checks your account's calendar permissions before deleting it."""
+        try:
+            _positive_integer(eventid, "eventid")
+            client.moodle_call(
+                "core_calendar_delete_calendar_events",
+                {"events": [{"eventid": eventid, "repeat": False}]},
+            )
+            return {"deleted": True, "eventid": eventid}
+        except Exception as exc:
+            return _calendar_tool_error("delete_calendar_event", exc)
+
+
 # ---------------------------------------------------------------------------
 # MCP server thread (runs in the background)
 # ---------------------------------------------------------------------------
@@ -654,7 +1736,10 @@ class MCPServerThread(threading.Thread):
             server = MCPServer(
                 name="moodle-mcp",
                 title="Moodle MCP Server",
-                description="Browse Moodle courses, read course activities and download files.",
+                description=(
+                    "Browse Moodle courses, read course activities, manage calendar "
+                    "events and download files."
+                ),
                 instructions=(
                     "Typical workflow:\n"
                     "1. Call list_courses (no arguments) to get the course ids.\n"
@@ -672,8 +1757,12 @@ class MCPServerThread(threading.Thread):
                     "visible submission status, files and rubric criteria.\n"
                     "5. upload_assignment_file(module_id=..., file_path=...) saves a "
                     "file as a draft only; it never submits the assignment for grading. "
-                    "It requires a configured Moodle web-service token and enabled "
-                    "mod_assign_save_submission / file upload services.\n"
+                    "It uses your signed-in Moodle session; Moodle still enforces the "
+                    "assignment's upload and submission permissions.\n"
+                    "6. Calendar tools use the signed-in Moodle session and list_courses "
+                    "for course ids; Moodle enforces the account's calendar permissions. "
+                    "Calendar date/time inputs must be ISO-8601 with an explicit timezone "
+                    "offset. Confirm with the user before deleting an event.\n"
                     "MCP tool access is kept in memory and can be viewed in the UI. "
                     "The access log does not include cookies, arguments, or Moodle content.\n"
                     "If a tool returns {'error': ...}, show that message to the user. "
@@ -928,8 +2017,7 @@ def register_tools(server):
     ) -> str:
         """Save a local file as an assignment submission draft (never submits it).
 
-        Requires a Moodle web-service token entered in the local server window,
-        with file upload and mod_assign_save_submission enabled for that token.
+        Uses the signed-in Moodle session and Moodle's normal assignment form.
         Existing submitted files are preserved unless replace_existing is true.
         """
         try:
@@ -943,52 +2031,26 @@ def register_tools(server):
                 raise ValueError("The selected file is empty.")
             if file_size > 50_000_000:
                 raise ValueError("Files larger than 50 MB cannot be uploaded.")
-            if not State.webservice_token:
+            if not State.cookie:
                 raise RuntimeError(
-                    "Set a Moodle web-service token in the server window first."
+                    "Sign in to Moodle or enter a valid Moodle session cookie first."
                 )
 
             session = _session()
-            assignment_page = session.get(
-                f"{State.base_url}/mod/assign/view.php?id={module_id}",
-                timeout=60,
+            assignment_url = (
+                f"{State.base_url}/mod/assign/view.php?id={module_id}"
             )
-            if assignment_page.status_code == 401 or "login/index.php" in assignment_page.url:
+            assignment_page = _get_moodle(
+                session, assignment_url, timeout=60
+            )
+            if (
+                assignment_page.status_code == 401
+                or "login/index.php" in assignment_page.url
+            ):
                 raise RuntimeError(
                     "Not authenticated. Update the Moodle session cookie in the server window."
                 )
             assignment_page.raise_for_status()
-            soup = BeautifulSoup(assignment_page.text, "html.parser")
-            course_ids = []
-            body = soup.body
-            if body and body.get("data-courseid", "").isdigit():
-                course_ids.append(int(body["data-courseid"]))
-            for link in soup.find_all("a", href=True):
-                match = re.search(r"/course/view\.php\?id=(\d+)", link["href"])
-                if match:
-                    course_ids.append(int(match.group(1)))
-            if not course_ids:
-                raise RuntimeError("Could not identify the assignment's course.")
-
-            assignment_id = None
-            for course_id in dict.fromkeys(course_ids):
-                response = _moodle_webservice_request(
-                    session,
-                    "mod_assign_get_assignments",
-                    {"courseids[0]": course_id},
-                )
-                for course in response.get("courses", []):
-                    for assignment in course.get("assignments", []):
-                        if int(assignment.get("cmid", -1)) == module_id:
-                            assignment_id = int(assignment["id"])
-                            break
-                if assignment_id is not None:
-                    break
-            if assignment_id is None:
-                raise RuntimeError(
-                    "Moodle did not return this assignment via mod_assign_get_assignments. "
-                    "Check that the web-service token has access to that service and course."
-                )
 
             details = parse_assignment_details(assignment_page.text, module_id)
             existing_files = [
@@ -1000,37 +2062,164 @@ def register_tools(server):
                     "replace_existing=true only if you intend to replace its file list."
                 )
 
+            edit_url = f"{assignment_url}&action=editsubmission"
+            submission_page = _get_moodle(session, edit_url, timeout=60)
+            if (
+                submission_page.status_code == 401
+                or "login/index.php" in submission_page.url
+            ):
+                raise RuntimeError(
+                    "Not authenticated. Update the Moodle session cookie in the server window."
+                )
+            submission_page.raise_for_status()
+            sesskey = _extract_sesskey(submission_page.text)
+            form_action, form_values = _moodle_form_values(
+                submission_page.text,
+                required_field="files_filemanager",
+                form_description="an assignment submission form",
+                function="assignment_submission_form",
+            )
+            submit_name, submit_value = _moodle_form_submitter(
+                submission_page.text, "files_filemanager"
+            )
+            try:
+                draft_item_id = int(form_values["files_filemanager"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise RuntimeError(
+                    "Moodle did not provide an assignment draft-file area."
+                ) from exc
+            if draft_item_id <= 0:
+                raise RuntimeError("Moodle returned an invalid assignment draft-file area.")
+
+            filemanager_options, repository_id = _find_filemanager_config(
+                submission_page.text
+            )
+            context_id = _moodle_context_id(
+                submission_page.text, filemanager_options
+            )
+            if existing_files and replace_existing:
+                _clear_assignment_draft_files(session, draft_item_id, sesskey)
+
+            upload_data = [
+                ("action", "upload"),
+                ("repo_id", str(repository_id)),
+                ("ctx_id", str(context_id)),
+                ("env", "filemanager"),
+                ("itemid", str(draft_item_id)),
+                ("sesskey", sesskey),
+                ("title", os.path.basename(local_path)),
+                ("savepath", "/"),
+            ]
+            for key in ("maxbytes", "areamaxbytes"):
+                value = filemanager_options.get(key)
+                if isinstance(value, (int, float)) and value >= 0:
+                    upload_data.append((key, str(int(value))))
+            accepted_types = filemanager_options.get("accepted_types", "*")
+            filepicker_options = filemanager_options.get("filepicker")
+            if (
+                accepted_types == "*"
+                and isinstance(filepicker_options, dict)
+            ):
+                accepted_types = filepicker_options.get("accepted_types", "*")
+            if isinstance(accepted_types, (list, tuple)):
+                upload_data.extend(
+                    ("accepted_types[]", str(value))
+                    for value in accepted_types
+                )
+            else:
+                upload_data.append(("accepted_types[]", str(accepted_types or "*")))
+
             with open(local_path, "rb") as file_handle:
                 upload_response = session.post(
-                    f"{State.base_url}/webservice/upload.php",
-                    params={"token": State.webservice_token},
-                    files={"file_1": (os.path.basename(local_path), file_handle)},
+                    _same_origin_url(
+                        f"{State.base_url}/repository/repository_ajax.php"
+                    ),
+                    data=upload_data,
+                    files={
+                        "repo_upload_file": (
+                            os.path.basename(local_path), file_handle
+                        )
+                    },
                     timeout=120,
+                    allow_redirects=False,
+                )
+            if upload_response.status_code in (301, 302, 303, 307, 308):
+                raise RuntimeError(
+                    "Moodle redirected the file upload instead of accepting it."
+                )
+            if (
+                upload_response.status_code == 401
+                or "login/index.php" in upload_response.url
+            ):
+                raise RuntimeError(
+                    "The Moodle session has expired. Update the session cookie in the server window."
                 )
             if upload_response.status_code >= 400:
                 raise RuntimeError(
-                    f"Moodle's file-upload endpoint returned HTTP "
+                    f"Moodle's assignment file-upload endpoint returned HTTP "
                     f"{upload_response.status_code}."
                 )
-            uploaded = upload_response.json()
-            if isinstance(uploaded, dict) and uploaded.get("error"):
-                raise RuntimeError(str(uploaded["error"]))
-            if not isinstance(uploaded, list) or not uploaded:
-                raise RuntimeError("Moodle returned an unexpected upload response.")
-            draft_item_id = int(uploaded[0]["itemid"])
-
-            warnings = _moodle_webservice_request(
-                session,
-                "mod_assign_save_submission",
-                {
-                    "assignmentid": assignment_id,
-                    "plugindata[files_filemanager]": draft_item_id,
-                },
-            )
-            if warnings:
+            try:
+                uploaded = upload_response.json()
+            except ValueError as exc:
                 raise RuntimeError(
-                    "Moodle uploaded the file to a draft area but could not save it "
-                    f"to the assignment: {json.dumps(warnings, ensure_ascii=False)}"
+                    "Moodle returned an unexpected assignment file-upload response."
+                ) from exc
+            if not isinstance(uploaded, dict) or uploaded.get("error"):
+                if isinstance(uploaded, dict) and uploaded.get("error"):
+                    raise RuntimeError(str(uploaded["error"]))
+                raise RuntimeError("Moodle returned an unexpected upload response.")
+            if int(uploaded.get("id", -1)) != draft_item_id:
+                raise RuntimeError(
+                    "Moodle uploaded the file to an unexpected draft area."
+                )
+
+            form_values["files_filemanager"] = str(draft_item_id)
+            form_values["sesskey"] = sesskey
+            form_values[submit_name] = submit_value
+            form_url = (
+                urljoin(submission_page.url, form_action)
+                if form_action
+                else submission_page.url
+            )
+            form_url = _same_origin_url(form_url)
+            form_response = session.post(
+                form_url,
+                data=form_values,
+                timeout=60,
+                allow_redirects=False,
+            )
+            if form_response.status_code in (301, 302, 303, 307, 308):
+                location = form_response.headers.get("Location", "")
+                if "login/index.php" in location or "/auth/" in location:
+                    raise RuntimeError(
+                        "The Moodle session has expired. Update the session cookie in the server window."
+                    )
+                redirect_url = _same_origin_url(
+                    urljoin(form_url, location)
+                )
+                if not urlparse(redirect_url).path.endswith(
+                    "/mod/assign/view.php"
+                ):
+                    raise RuntimeError(
+                        "Moodle redirected the assignment form to an unexpected page."
+                    )
+            elif form_response.status_code == 401 or "login/index.php" in form_response.url:
+                raise RuntimeError(
+                    "The Moodle session has expired. Update the session cookie in the server window."
+                )
+            else:
+                error_soup = BeautifulSoup(form_response.text, "html.parser")
+                errors = [
+                    item.get_text(" ", strip=True)
+                    for item in error_soup.select(
+                        ".error, .form-error, [role='alert']"
+                    )
+                    if item.get_text(" ", strip=True)
+                ]
+                raise RuntimeError(
+                    "; ".join(dict.fromkeys(errors))
+                    or "Moodle did not confirm saving the assignment draft."
                 )
             return json.dumps({
                 "module_id": module_id,
@@ -1043,6 +2232,8 @@ def register_tools(server):
         except Exception as e:  # noqa: BLE001
             return json.dumps({"error": str(e)}, ensure_ascii=False)
 
+    _register_calendar_tools(server)
+
 
 # ---------------------------------------------------------------------------
 # Tkinter UI
@@ -1051,8 +2242,8 @@ class App:
     def __init__(self, root: tk.Tk):
         self.root = root
         root.title("Moodle MCP Server")
-        root.geometry("560x590")
-        root.minsize(480, 510)
+        root.geometry("560x520")
+        root.minsize(480, 450)
 
         tk.Label(root,
                  text="Moodle session cookie — paste 'MoodleSession=…' or just the raw value:",
@@ -1082,29 +2273,6 @@ class App:
             justify="left").pack(fill="x", padx=12, pady=(4, 0))
         self.status = tk.Label(root, text="No cookie set.", anchor="w", fg="#555")
         self.status.pack(fill="x", padx=12, pady=(6, 0))
-
-        tk.Label(root, text="Optional Moodle web-service token (required for uploads):",
-                 anchor="w").pack(fill="x", padx=12, pady=(8, 2))
-        self.webservice_token_var = tk.StringVar()
-        self.webservice_token_entry = tk.Entry(
-            root, textvariable=self.webservice_token_var, show="*",
-            font=("TkDefaultFont", 10))
-        self.webservice_token_entry.pack(fill="x", padx=12)
-        self.webservice_token_var.trace_add(
-            "write", lambda *_: setattr(State, "webservice_token",
-                                        self.webservice_token_var.get().strip()))
-        self.token_import_btn = tk.Button(
-            root,
-            text="Import newly created token from browser",
-            command=self._start_token_import)
-        self.token_import_btn.pack(anchor="w", padx=12, pady=(4, 0))
-        tk.Label(
-            root,
-            text="Requires Moodle permission to create a token. Create it yourself in the browser; this app only imports the token Moodle displays once.",
-            anchor="w",
-            fg="#666",
-            wraplength=530,
-            justify="left").pack(fill="x", padx=12, pady=(2, 0))
 
         info_frame = tk.Frame(root)
         info_frame.pack(fill="both", expand=True, padx=12, pady=12)
@@ -1182,36 +2350,23 @@ class App:
             pass
 
     def _start_browser_login(self):
-        self._start_browser_flow(import_webservice_token=False)
-
-    def _start_token_import(self):
-        self._start_browser_flow(import_webservice_token=True)
-
-    def _start_browser_flow(self, import_webservice_token):
         if self.browser_login_thread and self.browser_login_thread.is_alive():
             return
         self.browser_login_cancel = threading.Event()
         self.browser_login_btn.config(state="disabled")
-        self.token_import_btn.config(state="disabled")
-        if import_webservice_token:
-            status = (
-                "Sign in if needed, then create a web-service token in the browser. "
-                "It will be imported when Moodle displays it.")
-            log_message = "Starting temporary browser to import a newly created web-service token."
-        else:
-            status = "Complete Microsoft sign-in in the temporary browser window."
-            log_message = "Starting temporary browser for Moodle Microsoft sign-in."
-        self.status.config(text=status, fg="#0366d6")
-        self._log(log_message)
+        self.status.config(
+            text="Complete Microsoft sign-in in the temporary browser window.",
+            fg="#0366d6",
+        )
+        self._log("Starting temporary browser for Moodle Microsoft sign-in.")
         self.browser_login_thread = threading.Thread(
             target=self._browser_login_worker,
-            args=(self.browser_login_cancel, import_webservice_token),
+            args=(self.browser_login_cancel,),
             daemon=True)
         self.browser_login_thread.start()
 
-    def _browser_login_worker(self, cancel_event, import_webservice_token=False):
+    def _browser_login_worker(self, cancel_event):
         cookie = None
-        token = None
         error = None
         try:
             from playwright.sync_api import Error as PlaywrightError
@@ -1240,12 +2395,8 @@ class App:
                                 "url": State.base_url,
                             }])
                         page = context.new_page()
-                        initial_url = (
-                            f"{State.base_url}/admin/webservice/tokens.php"
-                            if import_webservice_token and has_existing_session
-                            else f"{State.base_url}/auth/oidc/?source=loginpage")
                         page.goto(
-                            initial_url,
+                            f"{State.base_url}/auth/oidc/?source=loginpage",
                             wait_until="domcontentloaded",
                             timeout=60000)
 
@@ -1271,33 +2422,6 @@ class App:
                                     error = (
                                         "Moodle confirmed sign-in, but its "
                                         "MoodleSession cookie was not found.")
-                                if cookie and import_webservice_token:
-                                    page.goto(
-                                        f"{State.base_url}/admin/webservice/tokens.php",
-                                        wait_until="domcontentloaded",
-                                        timeout=60000)
-                                    while not cancel_event.is_set():
-                                        if page.is_closed():
-                                            error = (
-                                                "Token browser was closed before "
-                                                "Moodle displayed a new token.")
-                                            break
-                                        try:
-                                            token_element = page.locator(
-                                                "#copytoclipboardtoken")
-                                            if token_element.count():
-                                                token = (
-                                                    token_element.text_content(
-                                                        timeout=1000) or "").strip()
-                                                if token:
-                                                    break
-                                        except PlaywrightError:
-                                            if page.is_closed():
-                                                error = (
-                                                    "Token browser was closed before "
-                                                    "Moodle displayed a new token.")
-                                                break
-                                        time.sleep(0.5)
                                 break
                             time.sleep(0.5)
                     finally:
@@ -1309,36 +2433,21 @@ class App:
             return
         try:
             self.root.after(
-                0, lambda: self._complete_browser_flow(
-                    cookie, token, error, import_webservice_token))
+                0, lambda: self._complete_browser_flow(cookie, error))
         except tk.TclError:
             pass
 
-    def _complete_browser_flow(self, cookie, token, error, import_webservice_token):
+    def _complete_browser_flow(self, cookie, error):
         self.browser_login_btn.config(state="normal")
-        self.token_import_btn.config(state="normal")
         if cookie:
             self.cookie_var.set(cookie)
-        if token:
-            self.webservice_token_var.set(token)
-            self._log("Imported newly created Moodle web-service token.")
         if error:
             self.status.config(text=error, fg="#c62828")
             self._log(error)
             return
-        if import_webservice_token and not token:
-            message = "Moodle did not display a newly created web-service token."
-            self.status.config(text=message, fg="#c62828")
-            self._log(message)
-            return
-        if not import_webservice_token and cookie:
+        if cookie:
             self._log("Microsoft sign-in succeeded; imported the Moodle session cookie.")
             self._check_cookie()
-        elif import_webservice_token and token:
-            self.status.config(
-                text="New web-service token imported. The temporary browser was closed.",
-                fg="#1a7f3b")
-            self._log("Temporary token browser closed after import.")
         else:
             message = "Browser sign-in ended without an authenticated Moodle session."
             self.status.config(text=message, fg="#c62828")
