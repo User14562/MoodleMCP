@@ -7,13 +7,28 @@
 
 # Official MCP (Model Context Protocol) Python SDK - provides MCPServer and the
 # Streamable HTTP transport used by the server.
-mcp>=2.3.0
+mcp==2.3.0
 
 # HTTP client used to talk to Moodle (dashboard, course pages, file downloads).
-requests>=2.32.0
+requests==2.34.2
 
 # HTML parsing for Moodle's dashboard/course pages.
-beautifulsoup4>=4.12.0
+beautifulsoup4==4.15.0
 
 # ASGI server that hosts the MCP endpoint (http://127.0.0.1:8765/mcp).
-uvicorn>=0.30.0
+uvicorn==0.54.0
+
+# TypedDict support for Python versions without it in typing.
+typing_extensions==4.16.0
+
+# Optional: PDF text extraction (used when downloading .pdf files).
+pypdf==7.2.0
+
+# Optional: image OCR (used when downloading .png/.jpg/.jpeg/.tif/.tiff/.bmp files).
+# Requires the Tesseract OCR engine installed on the system.
+Pillow==13.0.0
+pytesseract==0.3.13
+
+# Optional: browser sign-in flow (used to import the Moodle session cookie).
+# Requires: python -m playwright install chromium
+playwright==1.65.2
