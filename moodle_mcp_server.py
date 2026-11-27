@@ -24,6 +24,7 @@ import socket
 import threading
 import time
 import tkinter as tk
+from tkinter import ttk
 import zipfile
 from datetime import datetime, time as datetime_time, timedelta, timezone
 from io import BytesIO
@@ -41,20 +42,27 @@ from bs4 import BeautifulSoup
 class State:
     cookie = ""            # e.g. "MoodleSession=abc123"
     base_url = "https://moodle-hnbk.de"
+    logged_in_user = ""
 
 
 class _MemoryLogHandler(logging.Handler):
     def __init__(self):
         super().__init__()
         self.messages = deque(maxlen=500)
+        self.sequence = 0
 
     def emit(self, record):
-        self.messages.append(self.format(record))
+        self.sequence += 1
+        self.messages.append((self.sequence, self.format(record)))
 
-    def get_messages(self):
+    def get_messages_since(self, sequence):
         self.acquire()
         try:
-            return list(self.messages)
+            return [
+                (message_sequence, message)
+                for message_sequence, message in self.messages
+                if message_sequence > sequence
+            ]
         finally:
             self.release()
 
@@ -89,6 +97,21 @@ def _lan_ipv4_addresses() -> list[str]:
         if not (parsed.is_loopback or parsed.is_link_local or parsed.is_unspecified):
             addresses.add(address)
     return sorted(addresses)
+
+
+def _extract_logged_in_user(html_text: str) -> str:
+    patterns = (
+        r"(?:You are logged in as|Logged in as)\s+(.+?)(?:\s+\(|\s+(?:Log out|Logout)\b|$)",
+        r"Sie sind angemeldet als\s+(.+?)(?:\s+\(|\s+Abmelden\b|$)",
+        r"Angemeldet als\s+(.+?)(?:\s+\(|\s+Abmelden\b|$)",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, html_text, flags=re.IGNORECASE)
+        if match:
+            who = re.sub(r"\s+\(.*$", "", match.group(1)).strip(" \t\r\n.;")
+            if who:
+                return who
+    return "?"
 
 
 _LOGGER, _LOG_HANDLER = _configure_logging()
@@ -1722,11 +1745,21 @@ def _register_calendar_tools(server, client=None) -> None:
 # MCP server thread (runs in the background)
 # ---------------------------------------------------------------------------
 class MCPServerThread(threading.Thread):
-    def __init__(self, port: int, on_ready, on_error):
+    def __init__(self, port: int, host: str, on_ready, on_error, on_stopped):
         super().__init__(daemon=True)
         self.port = port
+        self.host = host
         self.on_ready = on_ready      # called with (host, port) when serving
         self.on_error = on_error      # called with an error message
+        self.on_stopped = on_stopped
+        self.stop_requested = threading.Event()
+        self.uvicorn_server = None
+
+    def stop(self):
+        self.stop_requested.set()
+        srv = self.uvicorn_server
+        if srv is not None:
+            srv.should_exit = True
 
     def run(self):
         try:
@@ -1734,7 +1767,7 @@ class MCPServerThread(threading.Thread):
             from mcp.server.mcpserver import MCPServer
 
             server = MCPServer(
-                name="moodle-mcp",
+                name="Moodle MCP",
                 title="Moodle MCP Server",
                 description=(
                     "Browse Moodle courses, read course activities, manage calendar "
@@ -1773,11 +1806,20 @@ class MCPServerThread(threading.Thread):
             register_tools(server)
             starlette_app = server.streamable_http_app(stateless_http=True, json_response=True)
 
-            config = uvicorn.Config(starlette_app, host="127.0.0.1", port=self.port, log_level="warning")
+            config = uvicorn.Config(
+                starlette_app,
+                host=self.host,
+                port=self.port,
+                log_level="warning",
+                timeout_graceful_shutdown=5,
+            )
             srv = uvicorn.Server(config)
             self.uvicorn_server = srv                # expose for the Stop button
-            self.on_ready("127.0.0.1", self.port)    # notify UI before blocking
+            if self.stop_requested.is_set():
+                srv.should_exit = True
+            self.on_ready(self.host, self.port)      # notify UI before blocking
             srv.run()                              # blocks until the server stops
+            self.on_stopped()
         except Exception as e:  # noqa: BLE001
             import traceback
             self.on_error(f"{type(e).__name__}: {e}\n\n{traceback.format_exc()}")
@@ -2254,8 +2296,6 @@ class App:
         self.cookie_entry = tk.Entry(cookie_frame, textvariable=self.cookie_var, font=("TkDefaultFont", 10))
         self.cookie_entry.pack(side="left", fill="x", expand=True)
         tk.Button(cookie_frame, text="Paste from clipboard", command=self._paste_cookie).pack(side="left", padx=6)
-        self.check_btn = tk.Button(cookie_frame, text="Check", command=self._check_cookie)
-        self.check_btn.pack(side="left", padx=6)
 
         sign_in_frame = tk.Frame(root)
         sign_in_frame.pack(fill="x", padx=12, pady=(4, 0))
@@ -2276,72 +2316,76 @@ class App:
 
         info_frame = tk.Frame(root)
         info_frame.pack(fill="both", expand=True, padx=12, pady=12)
-        try:
-            lan_addresses = _lan_ipv4_addresses()
-            ip_text = ", ".join(lan_addresses) if lan_addresses else "unavailable"
-        except OSError as e:
-            ip_text = f"unavailable ({e})"
-        self.ip_label = tk.Label(
+        self.logged_in_label = tk.Label(
             info_frame,
-            text=f"LAN IPv4:  {ip_text}  (server remains localhost-only)",
+            text="Logged in as:  —",
             wraplength=520,
             justify="left")
-        self.ip_label.pack(anchor="w")
-        self.port_label = tk.Label(info_frame, text="Serving on:  —")
+        self.logged_in_label.pack(anchor="w")
+        self.port_label = tk.Label(info_frame, text="—")
         self.port_label.pack(anchor="w")
-        self.url_label = tk.Label(info_frame, text="MCP endpoint:  —", fg="#0366d6")
-        self.url_label.pack(anchor="w", pady=(4, 0))
-        tk.Button(info_frame, text="View access log",
-                  command=self._show_access_log).pack(anchor="w", pady=(4, 0))
+        endpoint_frame = tk.Frame(info_frame)
+        endpoint_frame.pack(fill="x", pady=(4, 0))
+        self.url_label = tk.Label(
+            endpoint_frame, text="MCP endpoint:  —", fg="#0366d6", anchor="w")
+        self.url_label.pack(side="left", fill="x", expand=True)
+        self.copy_endpoint_btn = tk.Button(
+            endpoint_frame,
+            text="Copy endpoint",
+            command=self._copy_endpoint,
+            state="disabled")
+        self.copy_endpoint_btn.pack(side="right", padx=(6, 0))
         tk.Label(info_frame, text="Any MCP client (Claude Desktop, Cursor, etc.) can connect to the URL above.",
                  fg="#888", wraplength=520).pack(anchor="w", pady=(10, 0))
 
         btn_frame = tk.Frame(root)
         btn_frame.pack(fill="x", padx=12, pady=(0, 12))
-        self.start_btn = tk.Button(btn_frame, text="Start server", command=self._start_server, state="disabled")
+        self.start_btn = tk.Button(btn_frame, text="Start server", command=self._toggle_server, state="disabled")
         self.start_btn.pack(side="left")
-        self.stop_btn = tk.Button(btn_frame, text="Stop server", state="disabled", command=self._stop_server)
-        self.stop_btn.pack(side="right")
+        self.network_btn = tk.Button(
+            btn_frame,
+            text="Enable network access",
+            command=self._toggle_network_access)
+        self.network_btn.pack(side="right")
+        port_frame = tk.Frame(btn_frame)
+        port_frame.pack(side="right", padx=(0, 8))
+        tk.Label(port_frame, text="Port:").pack(side="left", padx=(0, 4))
+        self.port_var = tk.StringVar(value="8765")
+        self.port_dropdown = ttk.Combobox(
+            port_frame,
+            textvariable=self.port_var,
+            values=tuple(str(port) for port in range(8765, 8776)),
+            state="readonly",
+            width=6)
+        self.port_dropdown.pack(side="left")
 
         self.log_text = tk.Text(root, height=8, font=("TkFixedFont", 9), state="disabled", wrap="word")
         self.log_text.pack(fill="both", expand=False, padx=12, pady=(0, 12))
+        self._access_log_sequence = 0
 
         self.cookie_var.trace_add("write", lambda *_: self._on_cookie_change())
         self.server_thread = None
         self.uvicorn_server = None
+        self.endpoint_url = ""
+        self.network_enabled = False
+        self.restart_after_stop = False
+        self.cookie_check_after_id = None
         self.browser_login_thread = None
         self.browser_login_cancel = None
-
-    def _show_access_log(self):
-        window = tk.Toplevel(self.root)
-        window.title("Moodle MCP access log")
-        window.geometry("720x360")
-
-        text_frame = tk.Frame(window)
-        text_frame.pack(fill="both", expand=True, padx=10, pady=10)
-        log_text = tk.Text(text_frame, wrap="none", state="disabled")
-        scrollbar = tk.Scrollbar(text_frame, command=log_text.yview)
-        log_text.config(yscrollcommand=scrollbar.set)
-        log_text.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
-
-        def refresh():
-            messages = _LOG_HANDLER.get_messages()
-            contents = "\n".join(messages) if messages else "(Access log is empty.)"
-            log_text.config(state="normal")
-            log_text.delete("1.0", "end")
-            log_text.insert("end", contents)
-            log_text.see("end")
-            log_text.config(state="disabled")
-
-        tk.Button(window, text="Refresh", command=refresh).pack(pady=(0, 10))
-        refresh()
+        self.root.after(500, self._append_access_logs)
 
     def _log(self, msg: str):
         self.log_text.config(state="normal")
         self.log_text.insert("end", f"{msg}\n")
         self.log_text.see("end")
         self.log_text.config(state="disabled")
+
+    def _append_access_logs(self):
+        for sequence, message in _LOG_HANDLER.get_messages_since(
+                self._access_log_sequence):
+            self._access_log_sequence = sequence
+            self._log(message)
+        self.root.after(500, self._append_access_logs)
 
     def _paste_cookie(self):
         try:
@@ -2447,7 +2491,6 @@ class App:
             return
         if cookie:
             self._log("Microsoft sign-in succeeded; imported the Moodle session cookie.")
-            self._check_cookie()
         else:
             message = "Browser sign-in ended without an authenticated Moodle session."
             self.status.config(text=message, fg="#c62828")
@@ -2455,83 +2498,169 @@ class App:
 
     def _on_cookie_change(self, *_):
         State.cookie = _normalize_cookie(self.cookie_var.get())
-        if State.cookie and self.server_thread is None:
-            self.start_btn.config(state="normal")
-
-    def _check_cookie(self):
-        """Verify the cookie by loading the dashboard in a background thread."""
+        State.logged_in_user = ""
+        self.logged_in_label.config(text="Logged in as:  —")
+        if self.server_thread is None:
+            self.start_btn.config(state="disabled")
+        if self.cookie_check_after_id is not None:
+            self.root.after_cancel(self.cookie_check_after_id)
+            self.cookie_check_after_id = None
         if not State.cookie:
             self.status.config(text="No cookie set.", fg="#555")
             return
-        self.check_btn.config(state="disabled")
+        self.status.config(text="Checking Moodle session automatically …", fg="#0366d6")
+        self.cookie_check_after_id = self.root.after(700, self._check_cookie)
+
+    def _check_cookie(self):
+        """Verify the cookie by loading the dashboard in a background thread."""
+        self.cookie_check_after_id = None
+        if not State.cookie:
+            self.status.config(text="No cookie set.", fg="#555")
+            return
         self.status.config(text="Checking cookie …", fg="#0366d6")
 
         def worker():
             try:
                 r = _get(f"{State.base_url}/my/")
-                m = re.search(
-                    r'Sie sind angemeldet als\s+(?:<a[^>]*>)?([^<]+?)</a>|Sie sind angemeldet als\s+([^<]+)\s*\(Abmelden\)',
-                    r.text)
-                who = (m.group(1) or m.group(2)).strip() if m else "?"
+                text = BeautifulSoup(r.text, "html.parser").get_text(" ", strip=True)
+                who = _extract_logged_in_user(text)
+                State.logged_in_user = who
                 self.root.after(0, lambda: (
                     self.status.config(text=f"Cookie valid — logged in as {who}", fg="#1a7f3b"),
+                    self.logged_in_label.config(text=f"Logged in as:  {who}" if who != "?" else "Logged in as:  ?"),
+                    self.start_btn.config(state="normal") if self.server_thread is None else None,
                     self._log(f"Cookie check OK: logged in as {who}")))
             except RuntimeError as e:
+                State.logged_in_user = ""
                 self.root.after(0, lambda: (
                     self.status.config(text="Cookie not valid.", fg="#c62828"),
+                    self.logged_in_label.config(text="Logged in as:  —"),
+                    self.start_btn.config(state="disabled") if self.server_thread is None else None,
                     self._log("Cookie check failed: " + str(e))))
             except Exception as e:  # noqa: BLE001
+                State.logged_in_user = ""
                 self.root.after(0, lambda: (
                     self.status.config(text=f"Check error: {e}", fg="#c62828"),
+                    self.logged_in_label.config(text="Logged in as:  —"),
+                    self.start_btn.config(state="disabled") if self.server_thread is None else None,
                     self._log(f"Cookie check error: {e}")))
-            finally:
-                self.root.after(0, lambda: self.check_btn.config(state="normal"))
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _start_server(self):
-        port = 8765
-        self.start_btn.config(state="disabled")
-        self.stop_btn.config(state="normal")
-        self._log(f"Starting MCP server on 127.0.0.1:{port} …")
-        self.port_label.config(text=f"Serving on:  127.0.0.1:{port}")
-        self.url_label.config(text=f"MCP endpoint:  http://127.0.0.1:{port}/mcp")
+        if self.server_thread is not None:
+            return
+        port = int(self.port_var.get())
+        bind_host = "0.0.0.0" if self.network_enabled else "127.0.0.1"
+        display_host = self._lan_endpoint_ip() if self.network_enabled else bind_host
+        self.start_btn.config(text="Stop server", state="normal")
+        self.network_btn.config(state="normal")
+        self.port_dropdown.config(state="disabled")
+        self._log(f"Starting MCP server on {display_host}:{port} …")
+        self.port_label.config(text=f"{display_host}:{port}")
+        self.endpoint_url = f"http://{display_host}:{port}/mcp"
+        self.url_label.config(
+            text=f"MCP endpoint:  {self.endpoint_url}")
+        self.copy_endpoint_btn.config(state="normal")
 
-        def on_ready(host, port_):
+        def on_ready(_host, port_):
             self.root.after(0, lambda: (
-                self._log(f"Server is up. Endpoint: http://{host}:{port_}/mcp"),
+                self._log(
+                    f"Server is up. Endpoint: "
+                    f"http://{display_host}:{port_}/mcp"),
                 self.status.config(text="Running.", fg="#1a7f3b")))
 
         def on_error(msg):
             self.root.after(0, lambda: (
                 self._log("ERROR:\n" + msg),
-                self.start_btn.config(state="normal"),
-                self.stop_btn.config(state="disabled"),
-                self.status.config(text="Failed to start.", fg="#c62828")))
+                self._server_start_failed()))
 
-        self.server_thread = MCPServerThread(port, on_ready, on_error)
+        def on_stopped():
+            self.root.after(0, self._server_stopped)
+
+        self.server_thread = MCPServerThread(
+            port, bind_host, on_ready, on_error, on_stopped)
         self.server_thread.start()
 
-    def _stop_server(self):
-        srv = getattr(self.server_thread, "uvicorn_server", None) if self.server_thread else None
-        if srv is not None:
-            srv.should_exit = True
-            self._log("Stopping server …")
+    def _toggle_server(self):
+        if self.server_thread is not None:
+            self._stop_server()
         else:
-            self._log("No active uvicorn handle; thread will end when the app closes.")
-        self.stop_btn.config(state="disabled")
-        self.start_btn.config(state="normal")
+            self._start_server()
+
+    def _copy_endpoint(self):
+        if not self.endpoint_url:
+            return
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(self.endpoint_url)
+        except tk.TclError as e:
+            self.status.config(text=f"Could not copy endpoint: {e}", fg="#c62828")
+            self._log(f"Could not copy endpoint: {e}")
+            return
+        self.status.config(text="MCP endpoint copied to clipboard.", fg="#1a7f3b")
+
+    def _lan_endpoint_ip(self):
+        try:
+            addresses = _lan_ipv4_addresses()
+        except OSError:
+            addresses = []
+        return addresses[0] if addresses else "127.0.0.1"
+
+    def _toggle_network_access(self):
+        self.network_enabled = not self.network_enabled
+        if self.network_enabled:
+            self.network_btn.config(text="Disable network access")
+            self._log("Network access enabled for the MCP server.")
+        else:
+            self.network_btn.config(text="Enable network access")
+            self._log("Network access disabled; the MCP server will use localhost.")
+
+        if self.server_thread is not None:
+            self.restart_after_stop = True
+            self._stop_server()
+
+    def _server_stopped(self):
+        self.server_thread = None
+        self.uvicorn_server = None
+        self.start_btn.config(
+            text="Start server",
+            state="normal" if State.logged_in_user else "disabled")
+        self.port_dropdown.config(state="readonly")
+        self.port_label.config(text="—")
+        self.url_label.config(text="MCP endpoint:  —")
+        self.endpoint_url = ""
+        self.copy_endpoint_btn.config(state="disabled")
         self.status.config(text="Stopped.", fg="#888")
+        if self.restart_after_stop:
+            self.restart_after_stop = False
+            self.root.after(100, self._start_server)
+
+    def _server_start_failed(self):
+        self.server_thread = None
+        self.uvicorn_server = None
+        self.restart_after_stop = False
+        self.start_btn.config(
+            text="Start server",
+            state="normal" if State.logged_in_user else "disabled")
+        self.port_dropdown.config(state="readonly")
+        self.port_label.config(text="—")
+        self.url_label.config(text="MCP endpoint:  —")
+        self.endpoint_url = ""
+        self.copy_endpoint_btn.config(state="disabled")
+        self.status.config(text="Failed to start server.", fg="#c62828")
+
+    def _stop_server(self):
+        if self.server_thread is not None:
+            self.server_thread.stop()
+            self._log("Stopping server …")
+        self.start_btn.config(text="Stop server", state="disabled")
 
     def _on_close(self, *_):
         if self.browser_login_cancel is not None:
             self.browser_login_cancel.set()
-        try:
-            srv = getattr(self.server_thread, "uvicorn_server", None) if self.server_thread else None
-            if srv is not None:
-                srv.should_exit = True
-        except Exception:
-            pass
+        if self.server_thread is not None:
+            self.server_thread.stop()
         self.root.destroy()
 
 

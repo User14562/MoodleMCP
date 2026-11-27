@@ -27,10 +27,10 @@ python moodle_mcp_server.py
 
 The small GUI window opens. Sign in with Microsoft in the temporary browser window to import your
 Moodle session automatically. Alternatively, paste your `MoodleSession` cookie — either the full
-`MoodleSession=abc123` pair or just the raw value (`abc123`) — then click **Check**.
+`MoodleSession=abc123` pair or just the raw value (`abc123`). The session is checked automatically.
 
-Once the cookie is valid, click **Start server**. The server starts on `127.0.0.1:8765` and the
-endpoint is shown in the window:
+Once the cookie is valid, select a port from 8765-8775 (8765 by default) and click **Start server**.
+The endpoint is shown in the window; use **Copy endpoint** to copy it for your MCP client:
 
 ```
 http://127.0.0.1:8765/mcp
