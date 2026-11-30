@@ -16,7 +16,10 @@ Run it:  python moodle_mcp_server.py
 
 from __future__ import annotations
 
+import base64
+import binascii
 import html as _html
+import tempfile
 import json
 import logging
 from collections import deque
@@ -47,6 +50,8 @@ class State:
     wstoken = ""           # durable web-service token obtained via QR login
     userid = 0             # Moodle user id from core_webservice_get_site_info
     token_user = ""        # display name resolved through the wstoken
+    token_site = ""        # site name from core_webservice_get_site_info
+    token_functions = None  # number of web-service functions the token may call
     base_url = "https://moodle-hnbk.de"
     logged_in_user = ""
 
@@ -814,6 +819,252 @@ def exchange_qr_login(qrlogin: str, userid: str = "", base_url: str | None = Non
     )
 
 
+def fetch_profile_qr_data_uri() -> str:
+    """Read the mobile-app QR code from the user's own profile page.
+
+    Moodle renders the QR code server-side into the profile page HTML as
+    <div id="qrcode">…<img src="data:image/png;base64,…">…</div> — there is no
+    separate QR endpoint; the image ships inside the single profile-page
+    response. A plain GET with the MoodleSession cookie is enough (a GET needs
+    no sesskey). Returns the base64 PNG payload.
+    """
+    if not State.cookie:
+        raise MoodleError(
+            "profile_qr", "missing_session",
+            "Fetching the profile-page QR code needs the MoodleSession cookie sign-in first.",
+        )
+    try:
+        page = _get(f"{State.base_url}/user/profile.php").text
+    except RuntimeError as exc:
+        raise MoodleError("profile_qr", "not_authenticated", str(exc)) from exc
+    soup = BeautifulSoup(page, "html.parser")
+    container = soup.find("div", id="qrcode")
+    image = container.find("img", src=True) if container is not None else None
+    if image is None:
+        image = soup.find(
+            "img", src=lambda value: bool(value) and value.startswith("data:image/"))
+    if image is None:
+        # Some Moodle versions link the QR image instead of embedding it.
+        linked = soup.find(
+            "img", src=lambda value: bool(value) and "qr" in value.lower())
+        if linked is not None:
+            try:
+                response = _get(_same_origin_url(linked["src"]))
+            except (RuntimeError, ValueError) as exc:
+                raise MoodleError("profile_qr", "not_found", str(exc)) from exc
+            return base64.b64encode(response.content).decode("ascii")
+        raise MoodleError(
+            "profile_qr", "not_found",
+            "No QR code found on the profile page (the mobile-app QR login may be "
+            "disabled on this site, or this is not your own profile).",
+        )
+    src = image["src"].strip()
+    match = re.match(
+        r"data:image/([A-Za-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$", src)
+    if not match:
+        raise MoodleError(
+            "profile_qr", "invalid_response",
+            "The QR image on the profile page is not a base64 data URI.",
+        )
+    media = match.group(1).lower()
+    if media not in ("png", "jpeg", "jpg", "bmp", "webp", "gif", "tiff"):
+        raise MoodleError(
+            "profile_qr", "unsupported_image",
+            f"The QR image on the profile page is image/{media}; only raster images "
+            "can be decoded directly.",
+        )
+    return match.group(2)
+
+
+def _decode_qr_zxing(pil_image) -> str:
+    """Primary QR decoder: zxing-cpp over RGB/gray/upscaled variants."""
+    try:
+        import numpy as np
+        import zxingcpp
+        from PIL import Image
+    except ImportError:
+        return ""
+    lanczos = (Image.Resampling.LANCZOS if hasattr(Image, "Resampling")
+               else Image.LANCZOS)
+    try:
+        rgb = np.array(pil_image.convert("RGB"))
+        gray_image = pil_image.convert("L")
+        gray = np.array(gray_image)
+    except Exception:
+        return ""
+    candidates = [rgb, gray]
+    for scale in (2, 3):
+        if max(rgb.shape[:2]) * scale <= 4000:
+            width, height = gray_image.size
+            candidates.append(np.array(
+                gray_image.resize((width * scale, height * scale), lanczos)))
+    for candidate in candidates:
+        try:
+            results = zxingcpp.read_barcodes(candidate)
+        except Exception:
+            continue
+        for result in results:
+            if result.text:
+                return result.text
+    return ""
+
+
+def _decode_qr_cv2(raw: bytes) -> str:
+    """Fallback QR decoder: OpenCV over several preprocessing variants."""
+    try:
+        import numpy as np
+        import cv2
+    except ImportError:
+        return ""
+    image = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+    if image is None:
+        return ""
+    if image.ndim == 2:
+        bgr = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+    elif image.shape[2] == 4:
+        # Composite transparency over white so the quiet zone stays light.
+        alpha = image[:, :, 3:4].astype(np.float32) / 255.0
+        bgr = (image[:, :, :3].astype(np.float32) * alpha
+               + 255.0 * (1.0 - alpha)).astype(np.uint8)
+    else:
+        bgr = image
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    candidates = [bgr, gray]
+    for scale in (2, 3, 4):
+        if max(gray.shape) * scale <= 4000:
+            candidates.append(cv2.resize(
+                gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC))
+    _, otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    candidates.append(otsu)
+    candidates.append(cv2.bitwise_not(otsu))
+    detector = cv2.QRCodeDetector()
+    for candidate in candidates:
+        value, _points, _straight = detector.detectAndDecode(candidate)
+        if value:
+            return value
+        ok, decoded, _points, _straight = detector.detectAndDecodeMulti(candidate)
+        if ok:
+            for value in decoded:
+                if value:
+                    return value
+    return ""
+
+
+def _decode_qr_pyzbar(pil_image) -> str:
+    """Last-resort decoder: pyzbar (needs the system libzbar)."""
+    try:
+        from pyzbar.pyzbar import decode as zbar_decode
+    except ImportError:
+        return ""
+    try:
+        for result in zbar_decode(pil_image):
+            if result.data:
+                return result.data.decode("utf-8", "replace")
+    except Exception:
+        return ""
+    return ""
+
+
+def decode_qr_image(base64_png: str) -> str:
+    """Decode a base64 QR image to its text (the moodlemobile:// login link).
+
+    Primary decoder is zxing-cpp (`pip install zxing-cpp`); OpenCV
+    (opencv-python-headless) and pyzbar are fallbacks. Moodle ships the
+    profile QR as a palette PNG with a transparent background, which Pillow
+    normalizes to RGB first. On total failure the raw image is saved to the
+    temp dir (mode 0600) for manual inspection.
+    """
+    try:
+        raw = base64.b64decode(re.sub(r"\s+", "", base64_png), validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise MoodleError(
+            "profile_qr", "invalid_response", "The QR image data is not valid base64."
+        ) from exc
+    try:
+        from PIL import Image
+        pil_image = Image.open(BytesIO(raw))
+        shape = pil_image.size
+    except Exception as exc:
+        raise MoodleError(
+            "profile_qr", "invalid_response",
+            f"The QR image could not be read ({len(raw)} bytes): {exc}",
+        ) from exc
+
+    text = (
+        _decode_qr_zxing(pil_image)
+        or _decode_qr_cv2(raw)
+        or _decode_qr_pyzbar(pil_image)
+    )
+    if text:
+        return text.strip()
+
+    have_decoder = True
+    try:
+        import zxingcpp  # noqa: F401
+    except ImportError:
+        try:
+            import cv2  # noqa: F401
+        except ImportError:
+            have_decoder = False
+    if not have_decoder:
+        raise RuntimeError(
+            "Decoding the QR code image requires zxing-cpp "
+            "(pip install zxing-cpp numpy) or opencv-python-headless as a fallback."
+        )
+
+    debug_path = os.path.join(tempfile.gettempdir(), "moodle_profile_qr_debug.png")
+    try:
+        with open(debug_path, "wb") as handle:
+            handle.write(raw)
+        try:
+            os.chmod(debug_path, 0o600)
+        except OSError:
+            pass
+    except OSError:
+        debug_path = "(could not be saved)"
+    _LOGGER.warning(
+        "QR decode failed; image (%d bytes, size %s) saved to %s",
+        len(raw), shape, debug_path)
+    raise MoodleError(
+        "profile_qr", "decode_failed",
+        f"Could not decode the QR code image ({len(raw)} bytes, size {shape}). It was "
+        f"saved to {debug_path} for manual inspection — open it with any QR reader to "
+        "confirm it contains the moodlemobile:// login link.",
+    )
+
+
+def qr_login_link_from_profile() -> str:
+    """Fetch the profile-page QR code, decode it, return the moodlemobile:// link."""
+    link = decode_qr_image(fetch_profile_qr_data_uri())
+    if "qrlogin=" not in link:
+        raise MoodleError(
+            "profile_qr", "invalid_response",
+            "The decoded QR code does not contain a qrlogin key.",
+        )
+    host_match = re.match(r"moodlemobile://(https?://[^/?#]+)", link)
+    if host_match:
+        expected = urlparse(State.base_url)
+        actual = urlparse(host_match.group(1))
+        if actual.netloc.lower() != expected.netloc.lower():
+            raise MoodleError(
+                "profile_qr", "invalid_response",
+                "The QR code points to a different Moodle site than the configured one.",
+            )
+    return link
+
+
+def redeem_profile_qr_login() -> str:
+    """Full QR flow from the profile page to a wstoken.
+
+    The profile-page qrlogin key is created during the profile-page request from
+    this PC's IP, so redeeming it from the same PC via launch.php always satisfies
+    Moodle's IP binding. Returns the wstoken.
+    """
+    link = qr_login_link_from_profile()
+    parsed = parse_qr_login(link)
+    return exchange_qr_login(parsed["qrlogin"], parsed["userid"])
+
+
 def moodle_ws(wsfunction: str, **kwargs):
     """Call a Moodle REST web-service function using only the wstoken."""
     import requests
@@ -897,6 +1148,19 @@ def ws_site_info() -> dict:
     if isinstance(userid, int) and userid > 0:
         State.userid = userid
     return result
+
+
+def _apply_ws_site_info(info: dict) -> str:
+    """Cache the site-info fields shown in the UI; returns the display name."""
+    userid = info.get("userid")
+    if isinstance(userid, int) and userid > 0:
+        State.userid = userid
+    who = str(info.get("fullname") or info.get("username") or "?")
+    State.token_user = who
+    State.token_site = str(info.get("sitename") or "")
+    functions = info.get("functions")
+    State.token_functions = len(functions) if isinstance(functions, list) else None
+    return who
 
 
 # ---------------------------------------------------------------------------
@@ -3001,8 +3265,8 @@ class App:
     def __init__(self, root: tk.Tk):
         self.root = root
         root.title("Moodle MCP Server")
-        root.geometry("560x620")
-        root.minsize(480, 540)
+        root.geometry("560x660")
+        root.minsize(480, 580)
 
         tk.Label(root,
                  text="Moodle session cookie — paste 'MoodleSession=…' or just the raw value:",
@@ -3035,31 +3299,35 @@ class App:
 
         tk.Label(
             root,
-            text="Web-service token (wstoken) via QR code — additional sign-in: paste the "
-                 "QR login link from the Moodle app (moodlemobile://…?qrlogin=…&userid=…). "
-                 "It is shown in plain text and redeemed automatically, like the cookie:",
+            text="Web-service token (wstoken) — obtained automatically via the QR code:",
             anchor="w",
             wraplength=530,
             justify="left").pack(fill="x", padx=12, pady=(8, 2))
         token_frame = tk.Frame(root)
         token_frame.pack(fill="x", padx=12)
-        self.token_var = tk.StringVar()
-        self.token_entry = tk.Entry(
-            token_frame, textvariable=self.token_var, font=("TkDefaultFont", 10))
-        self.token_entry.pack(side="left", fill="x", expand=True)
-        self.paste_token_btn = tk.Button(
-            token_frame, text="Paste", command=self._paste_token)
-        self.paste_token_btn.pack(side="left", padx=6)
+        self.profile_qr_btn = tk.Button(
+            token_frame, text="Fetch QR from profile & redeem",
+            command=self._start_profile_qr_login)
+        self.profile_qr_btn.pack(side="left")
+        self.verify_token_btn = tk.Button(
+            token_frame, text="Verify", command=self._verify_token)
+        self.verify_token_btn.pack(side="left", padx=6)
         self.forget_token_btn = tk.Button(
-            token_frame, text="Forget", command=self._forget_token)
+            token_frame, text="Remove", command=self._forget_token)
         self.forget_token_btn.pack(side="left", padx=6)
+        self.token_status = tk.Label(
+            root, text="wstoken: none stored", anchor="w", fg="#555",
+            wraplength=530, justify="left")
+        self.token_status.pack(fill="x", padx=12, pady=(2, 0))
         tk.Label(
             root,
-            text="The wstoken is obtained only via the QR code. QR login keys are "
-                 "single-use, expire after a few minutes and are bound to the public IP "
-                 "of the device that generated the QR code (same WLAN/NAT as this PC "
-                 "required), so paste a fresh QR link. The resulting wstoken is stored in "
-                 "a local config file and stays valid until revoked. When a wstoken is "
+            text="With the session cookie, the QR code embedded in /user/profile.php "
+                 "(#qrcode data-URI image) is fetched, decoded and redeemed via "
+                 "launch.php — the key was created from this PC's IP, so it matches. "
+                 "QR keys are single-use and expire after a few minutes; the wstoken "
+                 "itself stays valid until revoked and is stored in a local config file. "
+                 "Verify checks the token via core_webservice_get_site_info and shows "
+                 "user, site and available web-service functions. When a wstoken is "
                  "set, tools use Moodle's REST web services.",
             anchor="w",
             fg="#666",
@@ -3124,14 +3392,12 @@ class App:
         self._access_log_sequence = 0
 
         self.cookie_var.trace_add("write", lambda *_: self._on_cookie_change())
-        self.token_var.trace_add("write", lambda *_: self._on_token_change())
         self.server_thread = None
         self.uvicorn_server = None
         self.endpoint_url = ""
         self.network_enabled = False
         self.restart_after_stop = False
         self.cookie_check_after_id = None
-        self.token_check_after_id = None
         self.browser_login_thread = None
         self.browser_login_cancel = None
         self.token_login_thread = None
@@ -3163,11 +3429,19 @@ class App:
         except tk.TclError:
             pass
 
-    def _paste_token(self):
-        try:
-            self.token_var.set(self.root.clipboard_get().strip())
-        except tk.TclError:
-            pass
+    def _token_status_text(self) -> str:
+        if State.token_user:
+            text = f"wstoken: valid — {State.token_user}"
+            if State.userid:
+                text += f" (userid {State.userid})"
+            if State.token_site:
+                text += f", site {State.token_site}"
+            if State.token_functions is not None:
+                text += f", {State.token_functions} web-service functions"
+            return text
+        if State.wstoken:
+            return "wstoken: stored, not verified yet"
+        return "wstoken: none stored"
 
     def _credentials(self) -> list[str]:
         parts = []
@@ -3198,48 +3472,83 @@ class App:
         else:
             self.status.config(text="No valid credentials set.", fg="#555")
             self.logged_in_label.config(text="Logged in as:  —")
+        self.token_status.config(text=self._token_status_text())
         self._update_start_btn()
 
-    def _on_token_change(self, *_):
-        """Auto-redeem a pasted QR login link, debounced like the cookie check."""
-        if self.token_check_after_id is not None:
-            self.root.after_cancel(self.token_check_after_id)
-            self.token_check_after_id = None
-        if not self.token_var.get().strip():
+    def _verify_token(self):
+        """Verify the stored wstoken against Moodle and show its info."""
+        if not State.wstoken:
+            self.status.config(
+                text="No wstoken stored — fetch the QR code first.", fg="#c62828")
             return
-        self.status.config(text="Redeeming QR login automatically …", fg="#0366d6")
-        self.token_check_after_id = self.root.after(700, self._start_token_login)
+        if self.token_login_thread and self.token_login_thread.is_alive():
+            return
+        self.status.config(text="Verifying wstoken …", fg="#0366d6")
+        self._log("Verifying wstoken via core_webservice_get_site_info.")
 
-    def _start_token_login(self):
-        self.token_check_after_id = None
-        value = self.token_var.get().strip()
-        if not value or (self.token_login_thread and self.token_login_thread.is_alive()):
-            return
-        self.status.config(text="Redeeming QR login …", fg="#0366d6")
-        self._log("QR sign-in started.")
-        self.token_login_thread = threading.Thread(
-            target=self._token_login_worker, args=(value,), daemon=True)
+        def worker():
+            error = None
+            try:
+                _apply_ws_site_info(ws_site_info())
+            except Exception as e:  # noqa: BLE001
+                error = str(e)
+                State.token_user = ""
+                State.token_site = ""
+                State.token_functions = None
+
+            def done():
+                self.token_login_thread = None
+                self._refresh_auth_ui()
+                if error:
+                    self.status.config(
+                        text="wstoken verification failed: " + error, fg="#c62828")
+                    self._log("wstoken verification failed: " + error)
+                else:
+                    self.status.config(text="wstoken verified.", fg="#1a7f3b")
+                    self._log("wstoken verified — " + self._token_status_text())
+                    self._maybe_auto_start_server()
+
+            try:
+                self.root.after(0, done)
+            except tk.TclError:
+                pass
+
+        self.token_login_thread = threading.Thread(target=worker, daemon=True)
         self.token_login_thread.start()
 
-    def _token_login_worker(self, value):
+    def _start_profile_qr_login(self):
+        """Fetch the QR from the profile page (cookie) and redeem it for a wstoken."""
+        if self.token_login_thread and self.token_login_thread.is_alive():
+            return
+        if not State.cookie:
+            self.status.config(
+                text="Fetching the profile QR code needs the MoodleSession cookie first.",
+                fg="#c62828")
+            return
+        self.status.config(text="Fetching QR code from the profile page …", fg="#0366d6")
+        self._log("Profile-QR sign-in started.")
+        self.token_login_thread = threading.Thread(
+            target=self._token_login_worker, args=(redeem_profile_qr_login,),
+            daemon=True)
+        self.token_login_thread.start()
+
+    def _token_login_worker(self, obtain):
         token = ""
-        who = ""
         error = None
         try:
             # The wstoken is obtained only via the QR login code.
-            parsed = parse_qr_login(value)
-            token = exchange_qr_login(parsed["qrlogin"], parsed["userid"])
+            token = obtain()
             if not token:
                 raise ValueError("No token received.")
             State.wstoken = token
-            info = ws_site_info()
-            who = str(info.get("fullname") or info.get("username") or "?")
-            State.token_user = who
+            _apply_ws_site_info(ws_site_info())
             _save_wstoken(token)
         except Exception as e:  # noqa: BLE001
             error = str(e)
             State.wstoken = ""
             State.token_user = ""
+            State.token_site = ""
+            State.token_functions = None
 
         def done():
             self.token_login_thread = None
@@ -3249,7 +3558,7 @@ class App:
                     text="QR sign-in failed: " + error, fg="#c62828")
                 self._log("QR sign-in failed: " + error)
             else:
-                self._log(f"Web-service token valid — logged in as {who}")
+                self._log("Web-service token valid — " + self._token_status_text())
                 self._maybe_auto_start_server()
 
         try:
@@ -3265,16 +3574,16 @@ class App:
 
         def worker():
             try:
-                info = ws_site_info()
-                who = str(info.get("fullname") or info.get("username") or "?")
-                State.token_user = who
+                _apply_ws_site_info(ws_site_info())
                 self.root.after(0, lambda: (
                     self._refresh_auth_ui(),
-                    self._log(f"Saved wstoken valid — logged in as {who}"),
+                    self._log("Saved wstoken valid — " + self._token_status_text()),
                     self._maybe_auto_start_server()))
             except Exception as e:  # noqa: BLE001
                 State.wstoken = ""
                 State.token_user = ""
+                State.token_site = ""
+                State.token_functions = None
                 _clear_saved_wstoken()
                 self.root.after(0, lambda: (
                     self._refresh_auth_ui(),
@@ -3285,9 +3594,10 @@ class App:
     def _forget_token(self):
         State.wstoken = ""
         State.token_user = ""
+        State.token_site = ""
+        State.token_functions = None
         _clear_saved_wstoken()
-        self.token_var.set("")
-        self._log("Saved wstoken forgotten.")
+        self._log("Stored wstoken removed.")
         self._refresh_auth_ui()
 
     def _start_browser_login(self):
@@ -3450,6 +3760,10 @@ class App:
         self._refresh_auth_ui()
         self._log(f"Cookie check OK: logged in as {who}")
         self._maybe_auto_start_server()
+        if not State.wstoken:
+            # No durable token yet: pull the QR from the profile page (same IP,
+            # so the qrlogin key matches) and redeem it for a wstoken.
+            self._start_profile_qr_login()
 
     def _on_auto_start_change(self):
         self._maybe_auto_start_server()
@@ -3472,7 +3786,8 @@ class App:
         self.start_btn.config(text="Stop server", state="normal")
         self.paste_cookie_btn.config(state="disabled")
         self.browser_login_btn.config(state="disabled")
-        self.paste_token_btn.config(state="disabled")
+        self.profile_qr_btn.config(state="disabled")
+        self.verify_token_btn.config(state="disabled")
         self.forget_token_btn.config(state="disabled")
         self.network_btn.config(state="normal")
         self.port_dropdown.config(state="disabled")
@@ -3552,7 +3867,8 @@ class App:
                 "disabled"
                 if self.browser_login_thread and self.browser_login_thread.is_alive()
                 else "normal"))
-        self.paste_token_btn.config(state="normal")
+        self.profile_qr_btn.config(state="normal")
+        self.verify_token_btn.config(state="normal")
         self.forget_token_btn.config(state="normal")
         self.port_dropdown.config(state="readonly")
         self.port_label.config(text="—")
@@ -3577,7 +3893,8 @@ class App:
                 "disabled"
                 if self.browser_login_thread and self.browser_login_thread.is_alive()
                 else "normal"))
-        self.paste_token_btn.config(state="normal")
+        self.profile_qr_btn.config(state="normal")
+        self.verify_token_btn.config(state="normal")
         self.forget_token_btn.config(state="normal")
         self.port_dropdown.config(state="readonly")
         self.port_label.config(text="—")

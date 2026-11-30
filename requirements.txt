@@ -32,3 +32,12 @@ pytesseract==0.3.13
 # Optional: browser sign-in flow (used to import the Moodle session cookie).
 # Requires: python -m playwright install chromium
 playwright==1.65.2
+
+# Optional: decode the QR-code image embedded in the profile page
+# (/user/profile.php, <div id="qrcode"><img src="data:image/png;base64,…">)
+# to obtain the qrlogin link automatically ("Fetch QR code from profile & redeem").
+# zxing-cpp is the primary decoder (Moodle ships palette PNGs with transparency,
+# which OpenCV's detector fails on); opencv-python-headless works as a fallback.
+zxing-cpp==3.2.0.post1
+numpy==2.4.6
+# opencv-python-headless==5.1.0.95   # optional fallback decoder

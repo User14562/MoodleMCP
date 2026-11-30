@@ -43,9 +43,29 @@ the token stays valid.
   redeemed from the same public IP that generated the QR code (e.g. the same home WLAN/NAT; a phone
   on mobile data will not match — see MDL-71907). Keys are PARAM_ALPHANUMEXT, so `-` and `_` are
   valid key characters and must not be truncated when parsing the link.
-- The wstoken is obtained **only via the QR code**: the GUI entry accepts just the QR login link,
-  shows it in plain text, and redeems it automatically when pasted (debounced, like the automatic
-  cookie check) — no separate sign-in button and no password/token endpoint is used.
+- The wstoken is obtained **only via the QR code**, fully automatically — there is no QR text
+  field anymore. The GUI's wstoken section has three actions:
+  - **Fetch QR from profile & redeem** (also runs automatically once after a successful cookie
+    check when no wstoken is stored yet): with the `MoodleSession` cookie, `GET /user/profile.php`
+    returns the profile HTML in which Moodle embeds the mobile-app QR code server-side as
+    `<div id="qrcode"><img src="data:image/png;base64,…">` (a data URI inside the single page
+    response — there is no separate QR endpoint, and a GET needs no sesskey).
+    `fetch_profile_qr_data_uri()` extracts the base64 image (data URI; if a Moodle version links
+    the QR image instead, it is downloaded with the session cookie; non-raster media types such as
+    SVG are rejected with `unsupported_image`), `decode_qr_image()` decodes it with **zxing-cpp**
+    as the primary decoder (Moodle ships the profile QR as a palette PNG with a transparent
+    background — index 0 = white + tRNS — which OpenCV's detector fails on; needs
+    `pip install zxing-cpp numpy`), Pillow normalizes the image to RGB first, and OpenCV
+    (`opencv-python-headless`, color/gray/alpha-composited/upscale/Otsu/inverted +
+    `detectAndDecodeMulti`) plus optional `pyzbar` serve as fallbacks; on failure the raw image is
+    saved to the temp dir, mode `0600`, for manual inspection, and
+    `redeem_profile_qr_login()` redeems the decoded `moodlemobile://…?qrlogin=…&userid=…` link via
+    `launch.php`. Because that key was created by this PC's own profile request, redeeming from the
+    same PC always satisfies the IP binding. The decoded link's host is checked against the
+    configured Moodle origin. The profile QR expires after ~10 minutes; redeem promptly.
+  - **Verify** re-checks the stored token via `core_webservice_get_site_info` and shows user,
+    userid, site name and the number of available web-service functions (`_apply_ws_site_info()`).
+  - **Remove** deletes the stored token (`_clear_saved_wstoken()`).
 - The returned `wstoken` is stored in a local config file (`~/.moodle_mcp_wstoken.json`, mode `0600`
   where the platform supports it) because it is a password equivalent. It is loaded again on startup
   and validated once via `core_webservice_get_site_info`; it is never logged or displayed.

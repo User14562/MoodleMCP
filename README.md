@@ -29,19 +29,27 @@ The small GUI window opens. Sign in with Microsoft in the temporary browser wind
 Moodle session automatically. Alternatively, paste your `MoodleSession` cookie — either the full
 `MoodleSession=abc123` pair or just the raw value (`abc123`). The session is checked automatically.
 
-As an additional sign-in method, paste the QR login link from the Moodle app
-(`moodlemobile://https://moodle-hnbk.de?qrlogin=…&userid=…`) into the wstoken field — it is shown in
-plain text and redeemed **automatically**, like the cookie check. The one-time `qrlogin` key is
-exchanged once via `admin/tool/mobile/launch.php` for a durable web-service token (`wstoken`), which
-is stored in `~/.moodle_mcp_wstoken.json` (mode `0600`) and reused on every start — no browser login
-and no re-login until the token is revoked. The wstoken is obtained only via the QR code. When a
-wstoken is set, the tools use Moodle's REST web services (`/webservice/rest/server.php`) with the
-token instead of the session cookie.
+As an additional sign-in method there is a **web-service token (wstoken)** section — no text field,
+no manual copying. The wstoken is obtained only via the QR code:
 
-QR keys are single-use, expire after a few minutes, and are bound to the public IP of the device that
-generated the QR code — so paste a fresh QR link immediately, with both devices on the same network
-(same public IP / same WLAN). A rejected key shows up as `invalidkey` with the HTTP status and a
-redacted server message in the log.
+- Click **Fetch QR from profile & redeem** (or let it run automatically once after a successful
+  cookie/browser sign-in when no wstoken is stored yet). With the session cookie, the server reads
+  the mobile-app QR code that Moodle embeds in your profile page (`/user/profile.php`,
+  `<div id="qrcode">` with a `data:image/png;base64,…` image — one GET, no sesskey needed),
+  decodes it (needs `zxing-cpp` + `numpy`; `opencv-python-headless` works as a fallback), and
+  redeems the contained `qrlogin` key
+  once via `admin/tool/mobile/launch.php`. The key was created from this PC's IP, so the IP check
+  always matches.
+- The section shows the token status: **Verify** re-checks it via `core_webservice_get_site_info`
+  and displays user, userid, site name and the number of available web-service functions;
+  **Remove** deletes the stored token.
+- The resulting `wstoken` is stored in `~/.moodle_mcp_wstoken.json` (mode `0600`) and reused on
+  every start — no re-login until the token is revoked (or the password changes; then fetch the QR
+  once more). When a wstoken is set, the tools use Moodle's REST web services
+  (`/webservice/rest/server.php`) with the token instead of the session cookie.
+
+QR keys are single-use and expire after a few minutes. A rejected key shows up as `invalidkey` with
+the HTTP status and a redacted server message in the log.
 
 Once the cookie is valid, select a port from 8765-8775 (8765 by default) and click **Start server**.
 The endpoint is shown in the window; use **Copy endpoint** to copy it for your MCP client:
