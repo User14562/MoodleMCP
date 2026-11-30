@@ -81,6 +81,24 @@ the connected AI agent:
 - `create_calendar_event(...)`, `update_calendar_event(...)`, and `delete_calendar_event(eventid)` —
   manage Moodle calendar events. Confirm with the user before deleting an event.
 
+- `import_calendar_from_url(url, courseid=None, max_events=500)` — import events from a remote
+  `.ics` URL (fetched without Moodle credentials; events that already exist with the same
+  name/start are skipped). `export_calendar_ics(start, end, courseid, save_dir, filename)` —
+  download the calendar as an RFC 5545 `.ics` file. `get_calendar_export_url(preset_what,
+  preset_time)` — Moodle's native iCal subscription URL (anyone with the URL can read the
+  calendar).
+
+- `search(query, course_id=None, max_results=50)` — full-text search across your enrolled
+  courses: course names, section titles/summaries, activity names/descriptions and file names.
+
+- `list_my_files(path="/", recursive=False)` — list files/folders in the "My files" private
+  area. `my_files_storage()` — file/folder counts and used bytes (plus quota when exposed).
+  `upload_my_file(file_path, path="/", filename="")` — upload a local file into My files
+  (draft upload, then moved into the private area; Moodle enforces the quota).
+  `remove_my_file(path)` — remove a file (confirm with the user first; stock Moodle web
+  services cannot delete private files, so this reports that and the file has to be removed
+  in the Moodle UI).
+
 A typical workflow for the agent: `list_courses` → `list_course_sections` → `list_section_files`
 → (optionally `list_folder_files`) → `download_file`.
 

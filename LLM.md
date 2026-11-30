@@ -86,7 +86,9 @@ Web-service functions used: `core_webservice_get_site_info`, `core_enrol_get_use
 `core_course_get_contents`, `mod_folder_get_folders_by_courses`, `core_calendar_get_calendar_events`,
 `core_calendar_create_calendar_events`, `core_calendar_update_calendar_events`,
 `core_calendar_delete_calendar_events`, `mod_assign_get_assignments`,
-`mod_assign_get_submission_status`, `mod_assign_save_submission`.
+`mod_assign_get_submission_status`, `mod_assign_save_submission`, `core_files_get_files`,
+`core_user_get_private_files_info`, `core_user_add_user_private_files`,
+`core_user_get_user_preferences`, `core_files_delete_draft_files`.
 
 File downloads append/replace `?token=<wstoken>` on the `fileurl`s delivered by
 `core_course_get_contents` (or on `/pluginfile.php/…` URLs directly); module links
@@ -179,6 +181,52 @@ The tool never calls Moodle's `submit_for_grading` operation and does not submit
 
 When `replace_existing=true`, existing files are removed from the Moodle draft area first through
 `/repository/draftfiles_ajax.php`, again using the session cookie and `sesskey`.
+
+## Search, "My files" and calendar URL import/export
+
+All of these tools are wstoken/REST-only like the rest.
+
+- `search(query, course_id=None, max_results=50)` scans the enrolled courses
+  (`core_enrol_get_users_courses` + `core_course_get_contents`) and matches the query
+  case-insensitively against course names, section titles/summaries, activity names and
+  descriptions, and file names inside activities/folders. Results carry the
+  `course_module_id` (`module_id`) so the agent can open a hit with
+  `download_file` / `read_file_text` / `list_folder_files`.
+- "My files" is the user's private files area (`component='user'`, `filearea='private'`,
+  `itemid=0` in the user context):
+  - The user context id is resolved once and cached in `State.user_context_id`: from
+    `core_webservice_get_site_info` (`usercontextid`, when the Moodle version exposes it),
+    from `core_user_get_private_files_info` when it carries a context id, and as a last
+    resort from a probe upload to `/webservice/upload.php` (the draft area lives in the
+    same user context; the probe draft file is deleted again via
+    `core_files_delete_draft_files`).
+  - `list_my_files` reads directories with `core_files_get_files` (optionally recursive,
+    bounded); file `url`s get the wstoken appended like other file URLs.
+  - `upload_my_file` uploads to the draft area via `/webservice/upload.php?token=…` and
+    moves the file into the private area with `core_user_add_user_private_files`
+    (Moodle enforces the user quota there; direct uploads into the private area are no
+    longer supported by Moodle).
+  - `my_files_storage` uses `core_user_get_private_files_info` (file/folder counts, used
+    bytes) and the `userquota` user preference via `core_user_get_user_preferences` for the
+    quota when the site exposes it.
+  - `remove_my_file` locates the entry via `core_files_get_files` and tries
+    `core_files_delete_files`; stock Moodle only deletes draft areas via web services, so
+    on a stock site the tool returns an `unsupported` error and the file must be removed in
+    the Moodle web UI.
+- Calendar URL actions work on plain iCalendar (RFC 5545) data, because Moodle exposes no
+  subscription/import/export web-service functions:
+  - `import_calendar_from_url(url, ...)` fetches a remote `.ics` over HTTPS **without any
+    Moodle credentials**, parses the VEVENTs (line unfolding, escapes, `DTSTART`/`DTEND`/
+    `DURATION`, `TZID` via `zoneinfo`, UTC `Z`, floating = local, `VALUE=DATE`, cancelled
+    events skipped), skips events that already exist (same name + start) and creates the
+    rest in batches through `core_calendar_create_calendar_events` as user events (or
+    course events when `courseid` is given).
+  - `export_calendar_ics(...)` renders the events from `core_calendar_get_calendar_events`
+    as a folded/escaped VCALENDAR (optionally saved to disk).
+  - `get_calendar_export_url(...)` builds Moodle's native subscription URL
+    (`/calendar/export_execute.php?…&authtoken=…&userid=…`) when the calendar authtoken is
+    exposed via `core_user_get_user_preferences`, verifies it with a credential-free GET,
+    and otherwise returns `export_url: null` with a note pointing to `export_calendar_ics`.
 
 ## How browser sign-in works
 

@@ -53,6 +53,7 @@ class State:
     cookie = ""            # setup only: "MoodleSession=abc123", used once to fetch the profile QR
     wstoken = ""           # durable web-service token obtained via QR login; used by all tools
     userid = 0             # Moodle user id from core_webservice_get_site_info
+    user_context_id = 0    # context id of the user context (holds the "My files" private area)
     token_user = ""        # display name resolved through the wstoken
     token_site = ""        # site name from core_webservice_get_site_info
     token_functions = None  # number of web-service functions the token may call
@@ -472,6 +473,17 @@ def extract_file_text(content: bytes, filename: str) -> str:
 _CALENDAR_ISO_WITH_OFFSET = re.compile(
     r"^\d{4}-\d{2}-\d{2}T.+(?:Z|[+-]\d{2}:\d{2})$")
 _CALENDAR_MAX_EVENTS = 50
+
+_SEARCH_MAX_RESULTS = 200
+_SEARCH_MAX_COURSES = 50
+
+_MY_FILES_MAX_UPLOAD_BYTES = 50_000_000
+_MY_FILES_MAX_LIST_ENTRIES = 1000
+_MY_FILES_MAX_LIST_DEPTH = 12
+
+_ICAL_MAX_IMPORT_BYTES = 5_000_000
+_ICAL_MAX_EVENTS = 2000
+_ICAL_IMPORT_BATCH = 50
 
 
 class MoodleError(Exception):
@@ -1530,6 +1542,733 @@ def _ws_upload_assignment_file(
     }, ensure_ascii=False)
 
 
+# ---------------------------------------------------------------------------
+# Search across the enrolled courses (issue #6) — REST (wstoken) only
+# ---------------------------------------------------------------------------
+
+def _search_snippet(text: str, needle: str, width: int = 90) -> str:
+    """Short context snippet around the first case-insensitive match."""
+    index = text.casefold().find(needle)
+    if index < 0:
+        return " ".join(text.split())[:width]
+    start = max(0, index - width // 3)
+    end = min(len(text), index + len(needle) + width)
+    snippet = " ".join(text[start:end].split())
+    if start > 0:
+        snippet = "..." + snippet
+    if end < len(text):
+        snippet = snippet + "..."
+    return snippet
+
+
+def _ws_search(query: str, course_id: int | None, max_results: int) -> dict:
+    """Full-text search over the enrolled courses (wstoken only): course names,
+    section titles/summaries, and activity names, descriptions and file names."""
+    needle = query.casefold()
+    courses = _ws_user_courses()
+    if course_id is not None:
+        courses = [course for course in courses if course["id"] == course_id]
+        if not courses:
+            raise RuntimeError(
+                f"Course {course_id} is not among your enrolled courses (see list_courses).")
+    scanned = courses[:_SEARCH_MAX_COURSES]
+    results = []
+    for course in scanned:
+        if needle in course["name"].casefold():
+            results.append({
+                "course_id": course["id"],
+                "course_name": course["name"],
+                "section_id": None,
+                "section_title": None,
+                "module_id": None,
+                "module_name": None,
+                "modtype": None,
+                "match": "course_name",
+                "snippet": _search_snippet(course["name"], needle),
+            })
+        for section in _ws_course_sections(course["id"]):
+            base = {
+                "course_id": course["id"],
+                "course_name": course["name"],
+                "section_id": section["id"],
+                "section_title": section["title"],
+            }
+            if needle in section["title"].casefold():
+                results.append({**base, "module_id": None, "module_name": None,
+                                "modtype": None, "match": "section_title",
+                                "snippet": _search_snippet(section["title"], needle)})
+            summary = _html_text(section.get("summary_html") or "")
+            if needle in summary.casefold():
+                results.append({**base, "module_id": None, "module_name": None,
+                                "modtype": None, "match": "section_summary",
+                                "snippet": _search_snippet(summary, needle)})
+            for module in section["modules"]:
+                if not isinstance(module, dict):
+                    continue
+                mod_name = str(module.get("name") or "")
+                fields = [("activity_name", mod_name)]
+                description = module.get("description")
+                if isinstance(description, str) and description.strip():
+                    fields.append(("activity_description", _html_text(description)))
+                for item in module.get("contents") or []:
+                    if isinstance(item, dict) and item.get("filename"):
+                        fields.append(("file_name", str(item["filename"])))
+                for match_field, text in fields:
+                    if text and needle in text.casefold():
+                        results.append({
+                            **base,
+                            "module_id": module.get("id"),
+                            "module_name": mod_name,
+                            "modtype": str(module.get("modname") or ""),
+                            "match": match_field,
+                            "snippet": _search_snippet(text, needle),
+                        })
+                        break
+            if len(results) >= max_results:
+                break
+        if len(results) >= max_results:
+            break
+    total = len(results)
+    return {
+        "query": query,
+        "course_scope": course_id if course_id is not None else "all enrolled courses",
+        "scanned_courses": len(scanned),
+        "match_count": total,
+        "returned_count": min(total, max_results),
+        "truncated": total > max_results,
+        "results": results[:max_results],
+    }
+
+
+# ---------------------------------------------------------------------------
+# "My files" (the user's private files area) — REST (wstoken) only (issue #12)
+# ---------------------------------------------------------------------------
+
+def _human_bytes(size) -> str:
+    try:
+        value = float(size)
+    except (TypeError, ValueError):
+        return "unknown"
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024 or unit == "TB":
+            return f"{int(value)} B" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} TB"
+
+
+def _normalize_my_files_path(path, parameter: str = "path") -> str:
+    """Normalize a directory path inside the private files area to Moodle's
+    '/dir/sub/' filepath form; rejects anything escaping the area."""
+    if not isinstance(path, str) or not path.strip():
+        raise ToolValidationError(
+            parameter, "Must be a folder path inside My files, e.g. '/' or '/Documents/'.")
+    if "\\" in path or "\x00" in path:
+        raise ToolValidationError(parameter, "Use '/' as the path separator.")
+    parts = [part for part in path.split("/") if part not in ("", ".")]
+    if any(part == ".." for part in parts):
+        raise ToolValidationError(
+            parameter, "Paths must stay inside My files ('..' is not allowed).")
+    return "/" + "/".join(parts) + ("/" if parts else "")
+
+
+def _split_my_files_file_path(path) -> tuple[str, str]:
+    """Split a file path inside My files into (directory '/dir/', filename)."""
+    normalized = _normalize_my_files_path(path, "path").rstrip("/")
+    if normalized == "":
+        raise ToolValidationError(
+            "path", "Pass the full file path, e.g. '/Documents/notes.txt'.")
+    dir_path, _, filename = normalized.rpartition("/")
+    return (dir_path or "") + "/", filename
+
+
+def _ws_user_context_id() -> int:
+    """Context id of the current user's context (it holds the private files area).
+
+    Resolved once and cached in State.user_context_id: from the site info when
+    the Moodle version exposes 'usercontextid', from the private-files info
+    response when it carries a context id, and as a last resort from the upload
+    endpoint response (the draft area lives in the same user context); the
+    probe draft file is deleted again right away."""
+    if State.user_context_id:
+        return State.user_context_id
+    info = ws_site_info()
+    ctx = info.get("usercontextid")
+    if isinstance(ctx, int) and ctx > 0:
+        State.user_context_id = ctx
+        return ctx
+    try:
+        pf_info = moodle_ws("core_user_get_private_files_info", userid=State.userid or 0)
+        if isinstance(pf_info, dict):
+            ctx = pf_info.get("contextid") or pf_info.get("areaid")
+            if isinstance(ctx, int) and ctx > 0:
+                State.user_context_id = ctx
+                return ctx
+    except MoodleError:
+        pass
+    import requests
+    try:
+        response = requests.post(
+            f"{State.base_url}/webservice/upload.php",
+            params={"token": State.wstoken},
+            files={"file_1": ("mcp-context-probe.txt", b"probe", "text/plain")},
+            timeout=60,
+        )
+    except requests.exceptions.RequestException as exc:
+        raise MoodleError(
+            "core_files_upload", "connection_error", "Could not connect to Moodle."
+        ) from exc
+    if response.status_code != 200:
+        raise MoodleError(
+            "core_files_upload", f"http_{response.status_code}",
+            "Moodle's upload endpoint rejected the request.")
+    try:
+        uploaded = response.json()
+    except ValueError as exc:
+        raise MoodleError(
+            "core_files_upload", "invalid_response",
+            "Moodle returned an unexpected upload response.") from exc
+    entry = (uploaded[0] if isinstance(uploaded, list) and uploaded
+             and isinstance(uploaded[0], dict) else {})
+    ctx = entry.get("contextid")
+    if isinstance(ctx, int) and ctx > 0:
+        State.user_context_id = ctx
+    draft_id = entry.get("itemid")
+    if isinstance(draft_id, int) and draft_id > 0:
+        try:
+            moodle_ws("core_files_delete_draft_files",
+                      itemid=draft_id, **{"filepaths[0]": "/"})
+        except MoodleError:
+            pass  # leftover draft files are purged automatically by Moodle
+    if State.user_context_id:
+        return State.user_context_id
+    raise MoodleError(
+        "core_files_get_files", "no_user_context",
+        "Could not determine the user context id needed to read My files.")
+
+
+def _ws_private_file_entries(dir_path: str) -> list[dict]:
+    """One directory of the private files area via core_files_get_files."""
+    context_id = _ws_user_context_id()
+    result = moodle_ws(
+        "core_files_get_files",
+        contextid=context_id,
+        component="user",
+        filearea="private",
+        itemid=0,
+        filepath=dir_path,
+        filename="",
+    )
+    if not isinstance(result, list):
+        raise MoodleError(
+            "core_files_get_files", "invalid_response",
+            "Moodle returned an unexpected file list.")
+    entries = []
+    for item in result:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("filename") or "")
+        if not name:
+            continue
+        is_dir = bool(item.get("isdir"))
+        file_url = item.get("fileurl")
+        timemodified = item.get("timemodified")
+        entries.append({
+            "name": name,
+            "path": str(item.get("filepath") or dir_path) + name,
+            "is_dir": is_dir,
+            "size_bytes": 0 if is_dir else int(item.get("filesize") or 0),
+            "modified": (_iso_from_timestamp(timemodified)
+                         if timemodified is not None else None),
+            "mimetype": item.get("mimetype") or None,
+            "url": (_ws_add_token(str(file_url))
+                    if file_url and not is_dir else None),
+        })
+    return entries
+
+
+def _ws_private_files_listing(path: str, recursive: bool) -> dict:
+    """List the private files area, optionally walking sub-directories."""
+    entries: list[dict] = []
+    truncated = False
+    queue = [(path, 0)]
+    while queue and len(entries) < _MY_FILES_MAX_LIST_ENTRIES:
+        current, depth = queue.pop(0)
+        for entry in _ws_private_file_entries(current):
+            entries.append(entry)
+            if (recursive and entry["is_dir"] and depth < _MY_FILES_MAX_LIST_DEPTH
+                    and len(entries) < _MY_FILES_MAX_LIST_ENTRIES):
+                queue.append((entry["path"] + "/", depth + 1))
+        if len(entries) >= _MY_FILES_MAX_LIST_ENTRIES:
+            truncated = True
+    return {"entries": entries, "truncated": truncated}
+
+
+def _ws_my_files_storage() -> dict:
+    """File/folder counts and used bytes (plus quota when exposed) of My files."""
+    if not State.userid:
+        ws_site_info()
+    info = moodle_ws("core_user_get_private_files_info", userid=State.userid)
+    if not isinstance(info, dict):
+        raise MoodleError(
+            "core_user_get_private_files_info", "invalid_response",
+            "Moodle returned unexpected storage info.")
+    used = info.get("filesize")
+    result = {
+        "area": "private (My files)",
+        "file_count": info.get("filecount"),
+        "folder_count": info.get("foldercount"),
+        "used_bytes": used if isinstance(used, int) else None,
+        "used_human": _human_bytes(used) if isinstance(used, (int, float)) else None,
+    }
+    for key in ("filesizewithoutreferences", "areamaxbytes"):
+        if isinstance(info.get(key), (int, float)):
+            result[key] = info[key]
+    quota = None
+    try:
+        prefs = moodle_ws("core_user_get_user_preferences", userid=State.userid)
+        mapping: dict[str, object] = {}
+        candidates = []
+        if isinstance(prefs, dict):
+            inner = prefs.get("preferences")
+            candidates = inner if isinstance(inner, list) else (
+                list(prefs.items()) if not isinstance(inner, (list, dict)) else [])
+        elif isinstance(prefs, list):
+            candidates = prefs
+        for item in candidates:
+            if isinstance(item, dict) and item.get("name"):
+                mapping[str(item["name"])] = item.get("value")
+            elif isinstance(item, (tuple, list)) and len(item) == 2:
+                mapping[str(item[0])] = item[1]
+        quota = mapping.get("userquota")
+    except MoodleError:
+        quota = None
+    if quota is not None:
+        try:
+            quota_bytes = int(str(quota))
+            result["quota_bytes"] = quota_bytes
+            result["quota_human"] = _human_bytes(quota_bytes)
+            if isinstance(used, int) and quota_bytes > 0:
+                result["used_percent"] = round(used * 100 / quota_bytes, 1)
+        except (TypeError, ValueError):
+            pass
+    return result
+
+
+def _ws_upload_my_file(local_path: str, dir_path: str, filename: str,
+                       file_size: int) -> dict:
+    """Upload a local file into the private files area (wstoken only).
+
+    Moodle no longer accepts direct uploads into the private area via
+    core_files_upload, so the file goes to the user's draft area through
+    /webservice/upload.php and is then moved into the private area with
+    core_user_add_user_private_files (which also enforces the user quota)."""
+    import requests
+    with open(local_path, "rb") as file_handle:
+        response = requests.post(
+            f"{State.base_url}/webservice/upload.php",
+            params={"token": State.wstoken, "filepath": dir_path},
+            files={"file_1": (filename, file_handle)},
+            timeout=120,
+        )
+    if response.status_code >= 400:
+        raise RuntimeError(
+            f"Moodle's web-service upload endpoint returned HTTP {response.status_code}.")
+    try:
+        uploaded = response.json()
+    except ValueError as exc:
+        raise RuntimeError("Moodle returned an unexpected upload response.") from exc
+    if isinstance(uploaded, dict) and uploaded.get("error"):
+        raise RuntimeError(str(uploaded["error"]))
+    if not isinstance(uploaded, list) or not uploaded:
+        raise RuntimeError("Moodle returned an unexpected upload response.")
+    entry = uploaded[0]
+    if not isinstance(entry, dict):
+        raise RuntimeError("Moodle returned an unexpected upload response.")
+    ctx = entry.get("contextid")
+    if isinstance(ctx, int) and ctx > 0:
+        State.user_context_id = ctx
+    draft_id = entry.get("itemid")
+    if not isinstance(draft_id, int) or draft_id <= 0:
+        raise RuntimeError("Moodle returned an invalid upload item id.")
+    warnings = moodle_ws("core_user_add_user_private_files", draftid=draft_id)
+    if warnings:
+        raise RuntimeError(
+            "Moodle uploaded the file but could not move it into My files: "
+            + json.dumps(warnings, ensure_ascii=False))
+    try:
+        moodle_ws("core_files_delete_draft_files",
+                  itemid=draft_id, **{"filepaths[0]": dir_path})
+    except MoodleError:
+        pass  # draft areas are purged automatically; a leftover draft is harmless
+    return {"path": dir_path + filename, "bytes": file_size, "draft_itemid": draft_id}
+
+
+def _ws_remove_my_file(path: str) -> dict:
+    """Remove a file from the private files area (wstoken only)."""
+    dir_path, filename = _split_my_files_file_path(path)
+    context_id = _ws_user_context_id()
+    entries = _ws_private_file_entries(dir_path)
+    matches = [entry for entry in entries if entry["name"] == filename]
+    if not matches:
+        raise MoodleError(
+            "core_files_get_files", "not_found",
+            f"No entry named '{filename}' was found in '{dir_path}' of My files.")
+    entry = matches[0]
+    try:
+        moodle_ws(
+            "core_files_delete_files",
+            contextid=context_id,
+            component="user",
+            filearea="private",
+            itemid=0,
+            filepath=dir_path,
+            filename=filename,
+        )
+    except MoodleError as exc:
+        raise MoodleError(
+            "core_files_delete_files", "unsupported",
+            "This Moodle does not delete private ('My files') files through web "
+            "services — core only exposes deletion of draft file areas "
+            "(core_files_delete_draft_files). Remove the file in the Moodle web UI "
+            "under 'My files', or replace it with upload_my_file.",
+        ) from exc
+    return {"removed": True, "path": entry["path"], "is_dir": entry["is_dir"]}
+
+
+# ---------------------------------------------------------------------------
+# iCalendar (RFC 5545) helpers for calendar URL import/export (issue #9)
+# ---------------------------------------------------------------------------
+
+def _ical_unfold(text: str) -> list[str]:
+    lines: list[str] = []
+    for raw in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if raw[:1] in (" ", "\t") and lines:
+            lines[-1] += raw[1:]
+        else:
+            lines.append(raw)
+    return lines
+
+
+def _ical_split_property(line: str) -> tuple[str, dict, str]:
+    """Split 'NAME;PARAM=VALUE;...:value' (the first ':' outside quotes wins)."""
+    in_quotes = False
+    split_at = -1
+    for index, char in enumerate(line):
+        if char == '"':
+            in_quotes = not in_quotes
+        elif char == ":" and not in_quotes:
+            split_at = index
+            break
+    if split_at < 0:
+        head, value = line, ""
+    else:
+        head, value = line[:split_at], line[split_at + 1:]
+    parts = head.split(";")
+    params = {}
+    for part in parts[1:]:
+        if "=" in part:
+            key, val = part.split("=", 1)
+            params[key.strip().upper()] = val.strip().strip('"')
+    return parts[0].strip().upper(), params, value
+
+
+def _ical_unescape(value: str) -> str:
+    return re.sub(
+        r"\\(.)",
+        lambda m: {"n": "\n", "N": "\n", ",": ",", ";": ";", "\\": "\\"}.get(
+            m.group(1), m.group(1)),
+        value,
+    )
+
+
+def _ical_parse_dt(value: str, params: dict) -> datetime | None:
+    """Parse an iCal DATE / DATE-TIME value ('Z' = UTC, TZID via zoneinfo,
+    floating times are interpreted as local time)."""
+    value = value.strip()
+    if params.get("VALUE", "").upper() == "DATE" or re.fullmatch(r"\d{8}", value):
+        try:
+            day = datetime.strptime(value[:8], "%Y%m%d").date()
+        except ValueError:
+            return None
+        return datetime.combine(day, datetime_time.min).astimezone()
+    match = re.fullmatch(r"(\d{8})T(\d{6})(Z?)", value)
+    if not match:
+        return None
+    try:
+        naive = datetime.strptime(match.group(1) + "T" + match.group(2),
+                                   "%Y%m%dT%H%M%S")
+    except ValueError:
+        return None
+    if match.group(3) == "Z":
+        return naive.replace(tzinfo=timezone.utc)
+    tzid = params.get("TZID")
+    if tzid:
+        try:
+            from zoneinfo import ZoneInfo
+            return naive.replace(tzinfo=ZoneInfo(tzid))
+        except Exception:
+            pass
+    return naive.astimezone()
+
+
+def _ical_parse_duration(value: str) -> int:
+    """Parse an RFC 5545 DURATION value (e.g. 'PT1H30M') into seconds."""
+    match = re.fullmatch(
+        r"([+-]?)P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?",
+        value.strip().upper())
+    if not match:
+        return 0
+    sign = -1 if match.group(1) == "-" else 1
+    weeks, days, hours, minutes, seconds = (
+        int(group) if group else 0 for group in match.groups()[1:])
+    return sign * ((weeks * 7 + days) * 86400 + hours * 3600
+                   + minutes * 60 + seconds)
+
+
+def _parse_ical_events(text: str) -> list[dict]:
+    """Parse the VEVENT blocks of an iCalendar text into plain dicts."""
+    raw_events: list[dict] = []
+    current = None
+    for line in _ical_unfold(text):
+        if not line.strip():
+            continue
+        name, params, value = _ical_split_property(line)
+        upper_value = value.strip().upper()
+        if name == "BEGIN" and upper_value == "VEVENT":
+            current = {}
+        elif name == "END" and upper_value == "VEVENT":
+            if current is not None:
+                raw_events.append(current)
+            current = None
+        elif current is not None:
+            current[name] = (params, value)
+    parsed = []
+    for event in raw_events:
+        if "DTSTART" not in event:
+            continue
+        start_params, start_value = event["DTSTART"]
+        start = _ical_parse_dt(start_value, start_params)
+        if start is None:
+            continue
+        duration = 0
+        if "DTEND" in event:
+            end_params, end_value = event["DTEND"]
+            end = _ical_parse_dt(end_value, end_params)
+            if end is not None:
+                duration = max(0, int((end - start).total_seconds()))
+        elif "DURATION" in event:
+            duration = max(0, _ical_parse_duration(event["DURATION"][1]))
+        if (event.get("STATUS", ({}, ""))[1] or "").strip().upper() == "CANCELLED":
+            continue
+        summary = _ical_unescape(event["SUMMARY"][1]) if "SUMMARY" in event else ""
+        description = (_ical_unescape(event["DESCRIPTION"][1])
+                       if "DESCRIPTION" in event else "")
+        location = _ical_unescape(event["LOCATION"][1]) if "LOCATION" in event else ""
+        parsed.append({
+            "uid": (event["UID"][1] if "UID" in event else "").strip(),
+            "name": summary.strip() or "Imported event",
+            "description": description.strip(),
+            "location": location.strip(),
+            "timestart": start,
+            "duration_seconds": duration,
+        })
+    return parsed
+
+
+def _ical_escape(value: str) -> str:
+    return (value.replace("\\", "\\\\").replace("\r", "").replace("\n", "\\n")
+            .replace(",", "\\,").replace(";", "\\;"))
+
+
+def _ical_format_dt(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _ical_fold(line: str) -> list[str]:
+    """Fold a content line at 75 octets without splitting multibyte chars."""
+    encoded = line.encode("utf-8")
+    if len(encoded) <= 75:
+        return [line]
+    out = []
+    first = True
+    while encoded:
+        limit = 75 if first else 74
+        chunk = encoded[:limit]
+        while chunk and (chunk[-1] & 0xC0) == 0x80:
+            chunk = chunk[:-1]
+        out.append(("" if first else " ") + chunk.decode("utf-8"))
+        encoded = encoded[len(chunk):]
+        first = False
+    return out
+
+
+def _build_ical(events: list[dict]) -> str:
+    """Build a standards-compliant VCALENDAR text from raw Moodle events."""
+    host = urlparse(State.base_url).netloc
+    stamp = _ical_format_dt(datetime.now(timezone.utc))
+    lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//MoodleMCP//Moodle MCP//EN",
+        "CALSCALE:GREGORIAN",
+        "METHOD:PUBLISH",
+    ]
+    for event in events:
+        try:
+            start_ts = int(event.get("timestart"))
+        except (TypeError, ValueError):
+            continue
+        try:
+            duration = int(event.get("duration", event.get("timeduration", 0)))
+        except (TypeError, ValueError):
+            duration = 0
+        lines.append("BEGIN:VEVENT")
+        lines.append(f"UID:{event.get('id')}@{host}")
+        lines.append(f"DTSTAMP:{stamp}")
+        lines.append(f"DTSTART:{_ical_format_dt(datetime.fromtimestamp(start_ts, timezone.utc))}")
+        if duration > 0:
+            end = datetime.fromtimestamp(start_ts + duration, timezone.utc)
+            lines.append(f"DTEND:{_ical_format_dt(end)}")
+        lines.append(f"SUMMARY:{_ical_escape(str(event.get('name') or ''))}")
+        description = _ical_escape(_html_text(str(event.get("description") or "")))
+        if description:
+            lines.append(f"DESCRIPTION:{description}")
+        lines.append("END:VEVENT")
+    lines.append("END:VCALENDAR")
+    folded: list[str] = []
+    for line in lines:
+        folded.extend(_ical_fold(line))
+    return "\r\n".join(folded) + "\r\n"
+
+
+def _ws_import_calendar_events(parsed: list[dict], course_id: int | None) -> dict:
+    """Create parsed iCal events in Moodle, skipping ones that already exist."""
+    if parsed:
+        min_ts = min(int(event["timestart"].timestamp()) for event in parsed) - 86400
+        max_ts = max(int(event["timestart"].timestamp()) for event in parsed) + 86400
+        existing = _ws_calendar_events(min_ts, max_ts, course_id, None)
+        existing_keys = {
+            (str(event.get("name", "")).strip().casefold(),
+             int(event.get("timestart", 0)))
+            for event in existing
+        }
+    else:
+        existing_keys = set()
+    seen_uids: set[str] = set()
+    to_create: list[dict] = []
+    skipped_existing = 0
+    for event in parsed:
+        if event["uid"]:
+            if event["uid"] in seen_uids:
+                continue
+            seen_uids.add(event["uid"])
+        key = (event["name"].casefold(), int(event["timestart"].timestamp()))
+        if key in existing_keys:
+            skipped_existing += 1
+            continue
+        to_create.append(event)
+    created_ids: list = []
+    errors: list[dict] = []
+    eventtype = "course" if course_id is not None else "user"
+    for offset in range(0, len(to_create), _ICAL_IMPORT_BATCH):
+        batch = to_create[offset:offset + _ICAL_IMPORT_BATCH]
+        params: dict[str, str | int] = {}
+        for index, event in enumerate(batch):
+            description = event["description"]
+            if event["location"]:
+                description = ((description + "\n\n") if description else "") \
+                    + "Location: " + event["location"]
+            params[f"events[{index}][name]"] = event["name"][:255]
+            params[f"events[{index}][description]"] = description
+            params[f"events[{index}][eventtype]"] = eventtype
+            params[f"events[{index}][timestart]"] = int(event["timestart"].timestamp())
+            params[f"events[{index}][duration]"] = event["duration_seconds"]
+            if course_id is not None:
+                params[f"events[{index}][courseid]"] = course_id
+        try:
+            result = moodle_ws("core_calendar_create_calendar_events", **params)
+        except MoodleError as exc:
+            errors.append({"errorcode": exc.code, "message": exc.message})
+            continue
+        created = result.get("events") if isinstance(result, dict) else result
+        if isinstance(created, list):
+            for item in created:
+                if isinstance(item, dict) and item.get("id") is not None:
+                    created_ids.append(item["id"])
+    return {
+        "parsed": len(parsed),
+        "imported": len(created_ids),
+        "created_event_ids": created_ids,
+        "skipped_existing": skipped_existing,
+        "errors": errors,
+    }
+
+
+def _ws_calendar_authtoken() -> str | None:
+    """Best-effort lookup of the calendar export authtoken in the user
+    preferences (not every Moodle version exposes it via web services)."""
+    try:
+        prefs = moodle_ws("core_user_get_user_preferences", userid=State.userid or 0)
+    except MoodleError:
+        return None
+    mapping: dict[str, object] = {}
+    candidates: list = []
+    if isinstance(prefs, dict):
+        inner = prefs.get("preferences")
+        if isinstance(inner, list):
+            candidates = inner
+        elif not isinstance(inner, (list, dict)):
+            candidates = list(prefs.items())
+    elif isinstance(prefs, list):
+        candidates = prefs
+    for item in candidates:
+        if isinstance(item, dict) and item.get("name"):
+            mapping[str(item["name"])] = item.get("value")
+        elif isinstance(item, (tuple, list)) and len(item) == 2:
+            mapping[str(item[0])] = item[1]
+    for key, value in mapping.items():
+        if "authtoken" in key.lower() and isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _ws_calendar_export_url(preset_what: str, preset_time: str) -> dict:
+    """Moodle's native iCal export (subscription) URL for the current user."""
+    if not State.userid:
+        ws_site_info()
+    authtoken = _ws_calendar_authtoken()
+    if not authtoken:
+        return {
+            "export_url": None,
+            "note": "This Moodle does not expose the calendar export authtoken via "
+                    "web services, so the native subscription URL cannot be built. "
+                    "Use export_calendar_ics to download the calendar as an .ics file "
+                    "instead (or copy the URL in the Moodle UI: Calendar → Export "
+                    "calendar → Get URL).",
+        }
+    url = (f"{State.base_url}/calendar/export_execute.php?icalendar=1"
+           f"&preset_what={preset_what}&preset_time={preset_time}"
+           f"&authtoken={authtoken}&userid={State.userid}")
+    import requests
+    verified = False
+    try:
+        with requests.get(url, timeout=30, stream=True) as response:
+            verified = response.status_code == 200
+            if verified:
+                head = next(response.iter_content(chunk_size=2048), b"")
+                verified = b"BEGIN:VCALENDAR" in head
+    except Exception:
+        verified = False  # verification is best-effort; the URL itself may still work
+    return {
+        "export_url": url,
+        "verified": verified,
+        "preset_what": preset_what,
+        "preset_time": preset_time,
+        "note": "Anyone with this URL can read your Moodle calendar events — "
+                "share it only with trusted calendar apps.",
+    }
+
+
 def parse_iso_datetime(value: str, parameter: str = "time") -> datetime:
     """Parse an ISO-8601 datetime only when it explicitly includes an offset."""
     if not isinstance(value, str) or not _CALENDAR_ISO_WITH_OFFSET.fullmatch(value):
@@ -1896,6 +2635,145 @@ def _register_calendar_tools(server) -> None:
         except Exception as exc:
             return _calendar_tool_error("delete_calendar_event", exc)
 
+    @server.tool()
+    @_logged_tool("import_calendar_from_url")
+    def import_calendar_from_url(
+        url: str,
+        courseid: int | None = None,
+        max_events: int = 500,
+    ) -> dict:
+        """Import calendar events from a remote iCalendar (.ics) URL into Moodle.
+
+        The URL must be https:// and is fetched WITHOUT any Moodle credentials.
+        Events become user events, or course events when courseid is given (use
+        list_courses for course ids). Events that already exist (same name and
+        start time) are skipped. Times must be ISO-8601 in the .ics file;
+        recurring rules (RRULE) are not imported — only the first occurrence.
+        Confirm the import with the user before calling."""
+        try:
+            if not isinstance(url, str) or not url.strip():
+                raise ToolValidationError(
+                    "url", "Must be an https:// URL of an .ics calendar file.")
+            url = url.strip()
+            parsed_url = urlparse(url)
+            if parsed_url.scheme != "https" or not parsed_url.netloc:
+                raise ToolValidationError("url", "Only https:// URLs are allowed.")
+            if courseid is not None:
+                courseid = _positive_integer(courseid, "courseid")
+            if (isinstance(max_events, bool) or not isinstance(max_events, int)
+                    or max_events < 1 or max_events > _ICAL_MAX_EVENTS):
+                raise ToolValidationError(
+                    "max_events", f"Must be an integer between 1 and {_ICAL_MAX_EVENTS}.")
+            import requests
+            try:
+                response = requests.get(url, timeout=30, stream=True)
+            except requests.exceptions.RequestException as exc:
+                raise RuntimeError("Could not fetch the calendar URL.") from exc
+            if response.status_code != 200:
+                status = response.status_code
+                response.close()
+                raise RuntimeError(f"The calendar URL returned HTTP {status}.")
+            content = bytearray()
+            for chunk in response.iter_content(chunk_size=65536):
+                content.extend(chunk)
+                if len(content) > _ICAL_MAX_IMPORT_BYTES:
+                    response.close()
+                    raise ValueError(
+                        f"The calendar file exceeds the {_ICAL_MAX_IMPORT_BYTES}-byte limit.")
+            response.close()
+            text = bytes(content).decode("utf-8", errors="replace")
+            parsed_events = _parse_ical_events(text)
+            total_parsed = len(parsed_events)
+            if len(parsed_events) > max_events:
+                parsed_events = parsed_events[:max_events]
+            summary = _ws_import_calendar_events(parsed_events, courseid)
+            return {
+                "source": url,
+                "parsed_events": total_parsed,
+                "imported": summary["imported"],
+                "created_event_ids": summary["created_event_ids"],
+                "skipped_existing": summary["skipped_existing"],
+                "errors": summary["errors"],
+                "eventtype": "course" if courseid is not None else "user",
+                "courseid": courseid,
+            }
+        except Exception as exc:
+            return _calendar_tool_error("import_calendar_from_url", exc)
+
+    @server.tool()
+    @_logged_tool("export_calendar_ics")
+    def export_calendar_ics(
+        start: str | None = None,
+        end: str | None = None,
+        courseid: int | None = None,
+        save_dir: str = "",
+        filename: str = "",
+        max_inline_chars: int = 50000,
+    ) -> dict:
+        """Export calendar events as an iCalendar (.ics) file (RFC 5545).
+
+        Times must be ISO-8601 with an offset; omitted dates default to
+        90 days back through 365 days ahead. Returns the .ics text (capped at
+        max_inline_chars) and, when save_dir is given, also saves it to disk.
+        The saved file can be imported into any calendar app."""
+        try:
+            today_ts = int(_local_midnight_today().timestamp())
+            start_ts = (_calendar_timestamp(start, "start") if start is not None
+                        else today_ts - 90 * 86400)
+            end_ts = (_calendar_timestamp(end, "end") if end is not None
+                      else today_ts + 365 * 86400)
+            if end_ts <= start_ts:
+                raise ToolValidationError("end", "Must be later than start.")
+            if courseid is not None:
+                courseid = _positive_integer(courseid, "courseid")
+            if (isinstance(max_inline_chars, bool) or not isinstance(max_inline_chars, int)
+                    or max_inline_chars < 0):
+                raise ToolValidationError(
+                    "max_inline_chars", "Must be a non-negative integer.")
+            events = _ws_calendar_events(start_ts, end_ts, courseid, None)
+            events.sort(key=lambda event: int(event.get("timestart", 0)))
+            ics = _build_ical(events)
+            result: dict = {
+                "events_exported": len(events),
+                "ics_chars": len(ics),
+                "truncated": len(ics) > max_inline_chars,
+                "ics": ics[:max_inline_chars],
+            }
+            if save_dir:
+                name = re.sub(r"[^A-Za-z0-9._-]", "_",
+                              filename or "moodle-calendar.ics")
+                os.makedirs(save_dir, exist_ok=True)
+                path = os.path.abspath(os.path.join(save_dir, name))
+                with open(path, "w", encoding="utf-8", newline="") as handle:
+                    handle.write(ics)
+                result["saved_to"] = path
+            return result
+        except Exception as exc:
+            return _calendar_tool_error("export_calendar_ics", exc)
+
+    @server.tool()
+    @_logged_tool("get_calendar_export_url")
+    def get_calendar_export_url(
+        preset_what: Literal["all", "courses"] = "all",
+        preset_time: Literal["thisweek", "thismonth", "recentupcoming"] = "recentupcoming",
+    ) -> dict:
+        """Get Moodle's native iCal export URL (the calendar subscription link
+        shown in the Moodle UI under Calendar → Export calendar → Get URL).
+
+        The URL works without a login for anyone who has it — share it only with
+        trusted calendar apps. When the Moodle version does not expose the
+        export token via web services, export_url is null and
+        export_calendar_ics should be used instead."""
+        try:
+            if preset_what not in ("all", "courses"):
+                raise ToolValidationError("preset_what", "Must be 'all' or 'courses'.")
+            if preset_time not in ("thisweek", "thismonth", "recentupcoming"):
+                raise ToolValidationError(
+                    "preset_time", "Must be 'thisweek', 'thismonth' or 'recentupcoming'.")
+            return _ws_calendar_export_url(preset_what, preset_time)
+        except Exception as exc:
+            return _calendar_tool_error("get_calendar_export_url", exc)
+
 
 # ---------------------------------------------------------------------------
 # MCP server thread (runs in the background)
@@ -1957,7 +2835,13 @@ class MCPServerThread(threading.Thread):
                     "6. Calendar tools use list_courses for course ids; Moodle enforces "
                     "the account's calendar permissions. Calendar date/time inputs must "
                     "be ISO-8601 with an explicit timezone offset. Confirm with the user "
-                    "before deleting an event.\n"
+                    "before deleting an event. import_calendar_from_url imports events "
+                    "from a remote .ics URL, export_calendar_ics downloads the calendar "
+                    "as an .ics file, and get_calendar_export_url returns Moodle's "
+                    "native calendar subscription URL.\n"
+                    "7. Use search(query=...) to find text across your courses, and "
+                    "list_my_files / my_files_storage / upload_my_file / remove_my_file "
+                    "to read and manage the 'My files' private area.\n"
                     "MCP tool access is kept in memory and can be viewed in the UI. "
                     "The access log does not include tokens, arguments, or Moodle content.\n"
                     "If a tool returns {'error': ...}, show that message to the user. "
@@ -2269,7 +3153,135 @@ def register_tools(server):
         except Exception as e:  # noqa: BLE001
             return json.dumps({"error": str(e)}, ensure_ascii=False)
 
+    @server.tool()
+    @_logged_tool("search")
+    def search(query: str, course_id: int | None = None,
+               max_results: int = 50) -> str:
+        """Search your Moodle courses for a text (case-insensitive).
+
+        Searches course names, section titles and summaries, activity names and
+        descriptions, and file names inside course activities/folders of your
+        enrolled courses.
+
+        Arguments:
+            query:       the text to look for (required, not empty).
+            course_id:   OPTIONAL numeric course id from list_courses to restrict
+                         the search to one course; omit to search all your courses.
+            max_results: OPTIONAL maximum number of matches returned (1-200).
+
+        Returns a JSON object with 'results': each match has course_id,
+        course_name, section_id, section_title, module_id (course_module_id),
+        module_name, modtype, 'match' (course_name / section_title /
+        section_summary / activity_name / activity_description / file_name) and
+        a text 'snippet'. Use module_id with download_file / read_file_text /
+        list_folder_files to open a matched file."""
+        try:
+            if not isinstance(query, str) or not query.strip():
+                raise ToolValidationError("query", "Must not be empty.")
+            if course_id is not None:
+                course_id = _positive_integer(course_id, "course_id")
+            if (isinstance(max_results, bool) or not isinstance(max_results, int)
+                    or max_results < 1 or max_results > _SEARCH_MAX_RESULTS):
+                raise ToolValidationError(
+                    "max_results",
+                    f"Must be an integer between 1 and {_SEARCH_MAX_RESULTS}.")
+            return json.dumps(
+                _ws_search(query.strip(), course_id, max_results),
+                ensure_ascii=False, indent=2)
+        except Exception as e:  # noqa: BLE001
+            return json.dumps({"error": str(e)}, ensure_ascii=False)
+
     _register_calendar_tools(server)
+    _register_myfiles_tools(server)
+
+
+def _register_myfiles_tools(server) -> None:
+    """Register the 'My files' (private files area) tools (wstoken / REST only)."""
+
+    @server.tool()
+    @_logged_tool("list_my_files")
+    def list_my_files(path: str = "/", recursive: bool = False) -> str:
+        """List the files and folders in your Moodle 'My files' (private files).
+
+        Arguments:
+            path:      folder inside My files, e.g. '/' (default) or '/Documents/'.
+            recursive: when true, sub-folders are listed too (bounded).
+
+        Returns a JSON object with 'entries': each entry has 'name', 'path',
+        'is_dir', 'size_bytes', 'modified', 'mimetype' and, for files, a 'url'
+        that download_file(url=...) can fetch."""
+        try:
+            dir_path = _normalize_my_files_path(path, "path")
+            listing = _ws_private_files_listing(dir_path, bool(recursive))
+            return json.dumps({
+                "area": "private (My files)",
+                "path": dir_path,
+                "recursive": bool(recursive),
+                "entry_count": len(listing["entries"]),
+                "truncated": listing["truncated"],
+                "entries": listing["entries"],
+            }, ensure_ascii=False, indent=2)
+        except Exception as e:  # noqa: BLE001
+            return json.dumps({"error": str(e)}, ensure_ascii=False)
+
+    @server.tool()
+    @_logged_tool("my_files_storage")
+    def my_files_storage() -> str:
+        """Show storage usage of 'My files': file count, folder count, used
+        bytes (human-readable) and, when the site exposes it, the quota."""
+        try:
+            return json.dumps(_ws_my_files_storage(), ensure_ascii=False, indent=2)
+        except Exception as e:  # noqa: BLE001
+            return json.dumps({"error": str(e)}, ensure_ascii=False)
+
+    @server.tool()
+    @_logged_tool("upload_my_file")
+    def upload_my_file(file_path: str, path: str = "/", filename: str = "") -> str:
+        """Upload a local file into your Moodle 'My files' (private files).
+
+        Arguments:
+            file_path: path of the local file to upload (max 50 MB, not empty).
+            path:      target folder inside My files ('/' by default).
+            filename:  OPTIONAL file name; defaults to the local file's name.
+
+        The file is uploaded to a draft area and then moved into My files;
+        Moodle enforces your storage quota. Returns JSON with 'saved_to'."""
+        try:
+            dir_path = _normalize_my_files_path(path, "path")
+            local_path = os.path.abspath(os.path.expanduser(file_path))
+            if not os.path.isfile(local_path):
+                raise ValueError("file_path must point to an existing regular file.")
+            file_size = os.path.getsize(local_path)
+            if not file_size:
+                raise ValueError("The selected file is empty.")
+            if file_size > _MY_FILES_MAX_UPLOAD_BYTES:
+                raise ValueError("Files larger than 50 MB cannot be uploaded.")
+            name = re.sub(r"[^A-Za-z0-9._-]", "_",
+                          filename or os.path.basename(local_path))
+            if not name or name in (".", ".."):
+                raise ValueError("Invalid filename.")
+            result = _ws_upload_my_file(local_path, dir_path, name, file_size)
+            return json.dumps({
+                "saved_to": result["path"],
+                "bytes": file_size,
+                "area": "private (My files)",
+            }, ensure_ascii=False, indent=2)
+        except Exception as e:  # noqa: BLE001
+            return json.dumps({"error": str(e)}, ensure_ascii=False)
+
+    @server.tool()
+    @_logged_tool("remove_my_file")
+    def remove_my_file(path: str) -> str:
+        """Remove a file (or empty folder entry) from 'My files' by its path.
+
+        Confirm the deletion with the user before calling. Note: stock Moodle
+        web services can only delete draft file areas, so on a stock site this
+        returns an 'unsupported' error and the file must be removed in the
+        Moodle web UI under 'My files'."""
+        try:
+            return json.dumps(_ws_remove_my_file(path), ensure_ascii=False, indent=2)
+        except Exception as e:  # noqa: BLE001
+            return json.dumps({"error": str(e)}, ensure_ascii=False)
 
 
 # ---------------------------------------------------------------------------
