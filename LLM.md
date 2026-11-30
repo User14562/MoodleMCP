@@ -17,17 +17,67 @@ as the browser UI.
 
 ## Authentication inputs
 
-The GUI accepts one of:
+The GUI accepts any of these sign-in methods (they can be combined; the wstoken takes precedence
+for the tools that support it):
 
 - An existing `MoodleSession` cookie, in full `MoodleSession=<value>` form or as the raw value.
 - A Microsoft browser sign-in session, from which Playwright copies the Moodle session cookie.
+- A Moodle-App QR login link or an existing web-service token (`wstoken`) — the additional,
+  durable sign-in method described below.
 
 The cookie is stored in process memory in `State.cookie`. It is not written to disk. It is attached
 to Moodle requests through `_session()` and `_headers()`.
 
-The previous web-service-token field and token-import flow have been removed from the UI and code.
-No `wstoken` or REST `/webservice/` upload flow is used by the current calendar or assignment
-implementation.
+## Web-service token (wstoken) sign-in via QR login
+
+As an additional sign-in method, the GUI can redeem a Moodle-App QR login link once and then use
+the resulting `wstoken` for Moodle REST web-service calls — no browser login and no re-login while
+the token stays valid.
+
+- The QR link has the form `moodlemobile://https://moodle-hnbk.de?qrlogin=<KEY>&userid=<ID>`.
+  The `qrlogin` key is a single-use, time-limited (~a few minutes TTL), IP-bound one-time key
+  (`core_userkey`, component `tool_mobile/qrlogin`) — not a session cookie.
+- `exchange_qr_login()` sends the key to `admin/tool/mobile/launch.php?qrlogin=…&userid=…&service=moodle_mobile_app`
+  with `allow_redirects=False` and parses the `token=` parameter from the `moodlemobile://…?token=…`
+  `Location` header — exactly like the Moodle mobile app. Because the key is IP-bound, it must be
+  redeemed from the same public IP that generated the QR code (e.g. the same home WLAN/NAT; a phone
+  on mobile data will not match — see MDL-71907). Keys are PARAM_ALPHANUMEXT, so `-` and `_` are
+  valid key characters and must not be truncated when parsing the link.
+- The wstoken is obtained **only via the QR code**: the GUI entry accepts just the QR login link,
+  shows it in plain text, and redeems it automatically when pasted (debounced, like the automatic
+  cookie check) — no separate sign-in button and no password/token endpoint is used.
+- The returned `wstoken` is stored in a local config file (`~/.moodle_mcp_wstoken.json`, mode `0600`
+  where the platform supports it) because it is a password equivalent. It is loaded again on startup
+  and validated once via `core_webservice_get_site_info`; it is never logged or displayed.
+- `moodle_ws(wsfunction, **kwargs)` then performs all REST calls against
+  `/webservice/rest/server.php` with `wstoken`, `wsfunction` and `moodlewsrestformat=json` —
+  no `MoodleSession` cookie is sent on these requests.
+
+Web-service functions used: `core_webservice_get_site_info`, `core_enrol_get_users_courses`,
+`core_course_get_contents`, `mod_folder_get_folders_by_courses`, `core_calendar_get_calendar_events`,
+`core_calendar_create_calendar_events`, `core_calendar_update_calendar_events`,
+`core_calendar_delete_calendar_events`, `mod_assign_get_assignments`,
+`mod_assign_get_submission_status`, `mod_assign_save_submission`.
+
+File downloads append/replace `?token=<wstoken>` on the `fileurl`s delivered by
+`core_course_get_contents` (or on `/pluginfile.php/…` URLs directly); module links
+(`/mod/…/view.php?id=…`) are resolved to their `pluginfile.php` file URL first. Assignment draft
+uploads go through `/webservice/upload.php?token=…` plus `mod_assign_save_submission`.
+
+Error handling:
+
+- Rejected `qrlogin` key (`invalidkey`): the key is single-use, expires after a few minutes, and is
+  bound to the public IP of the device that generated the QR code. Generate a fresh QR login in the
+  app, paste it immediately (redemption runs automatically), with both devices on the same public
+  IP / WLAN, and never retry the same link. The error message includes the HTTP status and a
+  redacted redirect target for diagnosis; the key itself is never logged.
+- `invalidtoken`: the wstoken was revoked (app sign-out, admin) or the Moodle password changed.
+  The saved token is cleared automatically; sign in once more (QR or password) to get a new one.
+- Web services disabled on the instance: `moodle_ws()` raises `webservices_disabled`; only the
+  `MoodleSession` cookie sign-in works then.
+
+When a `wstoken` is set, the course/file/calendar/assignment tools use the REST path above; with only
+a cookie set, the session-based HTML/AJAX path below is used.
 
 ## Automatic sesskey retrieval
 
@@ -118,21 +168,24 @@ Microsoft sign-in normally, and Moodle remains responsible for issuing the sessi
 ## Security boundaries
 
 - Requests are constrained to the configured Moodle origin.
-- Session cookies are not forwarded to external hosts.
-- Redirect targets are checked before cross-site access.
+- Session cookies are not forwarded to external hosts; wstoken requests send no cookie at all.
+- Redirect targets are checked before cross-site access (QR-login redemption never follows the
+  `moodlemobile://` redirect — the token is only read from the `Location` header).
 - State-changing operations require Moodle-issued keys and normal Moodle permissions.
 - The session key is parsed and sent internally.
-- No web-service token is stored or displayed.
-- HTTP 401, login redirects, missing keys, unexpected redirects, and Moodle permission errors are
-  surfaced to the caller.
+- The wstoken is stored only in the local config file `~/.moodle_mcp_wstoken.json` (mode `0600`
+  where supported); it is never logged, displayed, or sent to non-Moodle hosts.
+- HTTP 401, login redirects, missing keys, `invalidkey`/`invalidtoken`, unexpected redirects, and
+  Moodle permission errors are surfaced to the caller.
 
 ## MCP-facing behavior
 
 MCP tools and MCP clients do not need sesskey arguments. The relevant calendar and upload tools
 remain scoped to the current signed-in session.
 
-The session must still be refreshed when it expires. The UI asks for a new cookie or browser
-sign-in; this is an authentication refresh, not a newly added token workflow.
+The session cookie must still be refreshed when it expires. The UI asks for a new cookie or browser
+sign-in then. The wstoken does not expire on its own; it only becomes invalid when revoked or when
+the Moodle password changes, in which case the QR login is repeated once.
 
 ## Validation status
 

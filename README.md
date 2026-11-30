@@ -29,6 +29,20 @@ The small GUI window opens. Sign in with Microsoft in the temporary browser wind
 Moodle session automatically. Alternatively, paste your `MoodleSession` cookie — either the full
 `MoodleSession=abc123` pair or just the raw value (`abc123`). The session is checked automatically.
 
+As an additional sign-in method, paste the QR login link from the Moodle app
+(`moodlemobile://https://moodle-hnbk.de?qrlogin=…&userid=…`) into the wstoken field — it is shown in
+plain text and redeemed **automatically**, like the cookie check. The one-time `qrlogin` key is
+exchanged once via `admin/tool/mobile/launch.php` for a durable web-service token (`wstoken`), which
+is stored in `~/.moodle_mcp_wstoken.json` (mode `0600`) and reused on every start — no browser login
+and no re-login until the token is revoked. The wstoken is obtained only via the QR code. When a
+wstoken is set, the tools use Moodle's REST web services (`/webservice/rest/server.php`) with the
+token instead of the session cookie.
+
+QR keys are single-use, expire after a few minutes, and are bound to the public IP of the device that
+generated the QR code — so paste a fresh QR link immediately, with both devices on the same network
+(same public IP / same WLAN). A rejected key shows up as `invalidkey` with the HTTP status and a
+redacted server message in the log.
+
 Once the cookie is valid, select a port from 8765-8775 (8765 by default) and click **Start server**.
 The endpoint is shown in the window; use **Copy endpoint** to copy it for your MCP client:
 
@@ -70,6 +84,9 @@ Calendar date/time arguments require an ISO-8601 timezone offset and minute prec
 
 ## Notes
 
-- The session cookie is stored in memory only and is never written to disk.
+- The session cookie is stored in memory only and is never written to disk. The wstoken (QR login)
+  is a password equivalent: it is stored only in `~/.moodle_mcp_wstoken.json` with mode `0600`, is
+  never logged or displayed, and can be removed with the **Forget** button.
 - If a tool returns `{"error": ...}` with a 'Not authenticated' / HTTP 401 message, the cookie has
-  expired — paste a fresh one into the window and click **Check**.
+  expired — paste a fresh one into the window. With wstoken sign-in, an `invalidtoken` error means
+  the token was revoked (or the password changed) — sign in via the QR code once more.

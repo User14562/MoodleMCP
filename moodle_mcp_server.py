@@ -7,6 +7,9 @@ Moodle courses, browse the folders/files inside a course, and download files.
 
 It can use an existing MoodleSession cookie or complete Microsoft sign-in in a
 temporary browser window and import the Moodle session cookie automatically.
+As an additional sign-in method it can redeem a Moodle-App QR login link once
+(qrlogin key) and then authenticate durably through a web-service token
+(wstoken) over Moodle's REST API — no browser login, no re-login.
 
 Run it:  python moodle_mcp_server.py
 """
@@ -31,7 +34,7 @@ from io import BytesIO
 from functools import wraps
 from typing import Literal
 from typing_extensions import TypedDict
-from urllib.parse import unquote, urlencode, urljoin, urlparse
+from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse
 from xml.etree import ElementTree
 from bs4 import BeautifulSoup
 
@@ -41,6 +44,9 @@ from bs4 import BeautifulSoup
 # ---------------------------------------------------------------------------
 class State:
     cookie = ""            # e.g. "MoodleSession=abc123"
+    wstoken = ""           # durable web-service token obtained via QR login
+    userid = 0             # Moodle user id from core_webservice_get_site_info
+    token_user = ""        # display name resolved through the wstoken
     base_url = "https://moodle-hnbk.de"
     logged_in_user = ""
 
@@ -660,6 +666,599 @@ class ToolValidationError(ValueError):
 class RepeatSpec(TypedDict):
     repeats: int
     period_minutes: int
+
+
+# ---------------------------------------------------------------------------
+# Web-service token (wstoken) — additional sign-in method via QR login
+#
+# The Moodle-App QR login link has the form
+#     moodlemobile://https://moodle-hnbk.de?qrlogin=<KEY>&userid=<ID>
+# The qrlogin key is a time-limited, IP-bound one-time key (not a session
+# cookie). admin/tool/mobile/launch.php exchanges it for a durable
+# web-service token (wstoken) and redirects to moodlemobile://...?token=...
+# The wstoken then authenticates all REST web-service calls and stays valid
+# until it is explicitly revoked (or the Moodle password changes).
+# ---------------------------------------------------------------------------
+
+_TOKEN_STORE_NAME = ".moodle_mcp_wstoken.json"
+
+
+def _token_store_path() -> str:
+    """Local config file that stores the wstoken (a password equivalent)."""
+    return os.path.join(os.path.expanduser("~"), _TOKEN_STORE_NAME)
+
+
+def _save_wstoken(token: str) -> None:
+    path = _token_store_path()
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump({"base_url": State.base_url, "wstoken": token}, handle)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    except OSError as exc:
+        _LOGGER.warning("Could not persist the wstoken locally: %s", exc)
+
+
+def _load_saved_wstoken() -> str:
+    try:
+        with open(_token_store_path(), "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return ""
+    if isinstance(data, dict):
+        base = data.get("base_url")
+        token = data.get("wstoken")
+        if isinstance(base, str) and base.strip():
+            State.base_url = base.strip().rstrip("/")
+        if isinstance(token, str) and token.strip():
+            return token.strip()
+    elif isinstance(data, str) and data.strip():
+        return data.strip()
+    return ""
+
+
+def _clear_saved_wstoken() -> None:
+    try:
+        os.remove(_token_store_path())
+    except OSError:
+        pass
+
+
+def parse_qr_login(value: str) -> dict:
+    """Parse a Moodle-App QR login link into its qrlogin key and userid.
+
+    Accepts 'moodlemobile://https://moodle-hnbk.de?qrlogin=KEY&userid=ID',
+    a plain 'https://…?qrlogin=KEY&userid=ID' URL, 'qrlogin=KEY&userid=ID'
+    or a bare key. Returns {"qrlogin": KEY, "userid": ID} (userid may be "").
+    """
+    value = (value or "").strip()
+    # Moodle keys are PARAM_ALPHANUMEXT (letters, digits, '-' and '_'), so do not
+    # truncate at the first non-alphanumeric character.
+    qrlogin_match = re.search(r"(?:^|[?&])qrlogin=([^&#\s]+)", value)
+    if qrlogin_match:
+        qrlogin = unquote(qrlogin_match.group(1))
+    elif re.fullmatch(r"[0-9A-Za-z_-]{16,64}", value):
+        qrlogin = value
+    else:
+        raise ValueError(
+            "No qrlogin key found. Paste the full QR login link from the Moodle app "
+            "(moodlemobile://…?qrlogin=…&userid=…)."
+        )
+    userid_match = re.search(r"(?:^|[?&])userid=(\d+)", value)
+    return {"qrlogin": qrlogin, "userid": userid_match.group(1) if userid_match else ""}
+
+
+def exchange_qr_login(qrlogin: str, userid: str = "", base_url: str | None = None) -> str:
+    """Exchange a one-time qrlogin key for a durable wstoken via launch.php.
+
+    The redirect target uses the moodlemobile:// app schema, so redirects are
+    not followed; the token is parsed from the Location header instead, exactly
+    like the Moodle mobile app does. The key expires after a few minutes and
+    is bound to the IP that generated the QR code, so it must be redeemed from
+    the same machine/IP.
+    """
+    import requests
+
+    base = (base_url or State.base_url).rstrip("/")
+    params = {"qrlogin": qrlogin, "service": "moodle_mobile_app"}
+    if userid:
+        params["userid"] = userid
+    try:
+        response = requests.get(
+            f"{base}/admin/tool/mobile/launch.php",
+            params=params,
+            allow_redirects=False,
+            timeout=30,
+        )
+    except requests.exceptions.RequestException as exc:
+        raise MoodleError(
+            "qr_login", "connection_error", f"Could not reach Moodle: {exc}"
+        ) from exc
+    location = response.headers.get("Location", "")
+    if (response.status_code in (301, 302, 303, 307, 308)
+            and location.startswith("moodlemobile://")):
+        token = dict(parse_qsl(urlparse(location).query)).get("token", "")
+        if token:
+            return token
+        raise MoodleError(
+            "qr_login", "invalid_response",
+            "Moodle's QR-login redirect did not contain a token.",
+        )
+    # Rejected key. Never log the key itself or a Location that could carry a
+    # token — only the status code and a redacted redirect target go to the log.
+    safe_location = ""
+    if location:
+        parsed = urlparse(location)
+        query = [
+            (key, value)
+            for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+            if key not in ("token", "wstoken", "qrlogin")
+        ]
+        safe_location = parsed._replace(query=urlencode(query)).geturl()
+    _LOGGER.info(
+        "QR-login redemption rejected: HTTP %s, redirect=%s",
+        response.status_code, safe_location or "(none)",
+    )
+    body_snippet = _strip_tags(response.text or "").replace(qrlogin, "…")[:160]
+    raise MoodleError(
+        "qr_login", "invalidkey",
+        f"Moodle rejected the qrlogin key (invalidkey, HTTP {response.status_code}). "
+        "QR-login keys are single-use, expire after a few minutes, and are bound to "
+        "the public IP of the device that generated the QR code. Generate a fresh QR "
+        "login in the Moodle app and redeem it immediately from this PC — both devices "
+        "must share the same public IP (e.g. the same home WLAN; a phone on mobile "
+        "data will not match), and never retry the same link. "
+        "Server said: " + (body_snippet or "(no detail)"),
+    )
+
+
+def moodle_ws(wsfunction: str, **kwargs):
+    """Call a Moodle REST web-service function using only the wstoken."""
+    import requests
+
+    if not State.wstoken:
+        raise MoodleError(
+            wsfunction, "missing_wstoken",
+            "No web-service token is set. Sign in via QR code / wstoken in the server "
+            "window first (or use the MoodleSession cookie sign-in).",
+        )
+    payload = {
+        "wstoken": State.wstoken,
+        "wsfunction": wsfunction,
+        "moodlewsrestformat": "json",
+    }
+    payload.update(kwargs)
+    _LOGGER.info(
+        "Moodle web-service request %s params=%s",
+        wsfunction,
+        {key: value for key, value in payload.items() if key != "wstoken"},
+    )
+    try:
+        response = requests.post(
+            f"{State.base_url}/webservice/rest/server.php",
+            data=payload,
+            timeout=30,
+        )
+    except requests.exceptions.RequestException as exc:
+        raise MoodleError(
+            wsfunction, "connection_error", "Could not connect to Moodle."
+        ) from exc
+    if response.status_code != 200:
+        raise MoodleError(
+            wsfunction, f"http_{response.status_code}",
+            f"Moodle rejected the web-service request (HTTP {response.status_code}).",
+        )
+    try:
+        result = response.json()
+    except ValueError as exc:
+        text = (response.text or "")[:300]
+        if "webservice" in text.lower() or "web service" in text.lower():
+            raise MoodleError(
+                wsfunction, "webservices_disabled",
+                "Web services are disabled on this Moodle site; only the MoodleSession "
+                "cookie sign-in works.",
+            ) from exc
+        raise MoodleError(
+            wsfunction, "invalid_response", "Moodle did not return valid JSON."
+        ) from exc
+    if isinstance(result, dict) and (result.get("exception") or result.get("errorcode")):
+        code = str(result.get("errorcode") or result.get("exception"))
+        message = str(result.get("message") or "Moodle web-service request failed.")
+        if code == "invalidtoken":
+            State.wstoken = ""
+            State.token_user = ""
+            _clear_saved_wstoken()
+            raise MoodleError(
+                wsfunction, code,
+                "The wstoken is no longer valid (revoked, or the Moodle password was "
+                "changed). Run the QR login once more to obtain a new token.",
+            )
+        if "webservice" in code.lower() or "enablews" in code.lower():
+            raise MoodleError(
+                wsfunction, "webservices_disabled",
+                "Web services are disabled on this Moodle site; only the MoodleSession "
+                "cookie sign-in works.",
+            )
+        raise MoodleError(wsfunction, code, message)
+    return result
+
+
+def ws_site_info() -> dict:
+    """core_webservice_get_site_info; also caches the Moodle user id."""
+    result = moodle_ws("core_webservice_get_site_info")
+    if not isinstance(result, dict):
+        raise MoodleError(
+            "core_webservice_get_site_info", "invalid_response",
+            "Moodle returned an unexpected site-info response.",
+        )
+    userid = result.get("userid")
+    if isinstance(userid, int) and userid > 0:
+        State.userid = userid
+    return result
+
+
+# ---------------------------------------------------------------------------
+# REST (wstoken) mappings for the MCP tools
+# ---------------------------------------------------------------------------
+
+def _ws_user_courses() -> list[dict]:
+    """Enrolled courses via core_enrol_get_users_courses (wstoken only)."""
+    if not State.userid:
+        ws_site_info()
+    result = moodle_ws("core_enrol_get_users_courses", userid=State.userid)
+    if not isinstance(result, list):
+        raise MoodleError(
+            "core_enrol_get_users_courses", "invalid_response",
+            "Moodle returned an unexpected course list.",
+        )
+    courses = []
+    for course in result:
+        if isinstance(course, dict) and course.get("id") is not None:
+            try:
+                course_id = int(course["id"])
+            except (TypeError, ValueError):
+                continue
+            courses.append({
+                "id": course_id,
+                "name": str(course.get("fullname") or course.get("shortname") or ""),
+            })
+    return sorted(courses, key=lambda course: course["id"])
+
+
+def _ws_course_sections(course_id: int) -> list[dict]:
+    """Raw sections (with modules) via core_course_get_contents (wstoken only)."""
+    result = moodle_ws("core_course_get_contents", courseid=course_id)
+    if not isinstance(result, list):
+        raise MoodleError(
+            "core_course_get_contents", "invalid_response",
+            "Moodle returned unexpected course contents.",
+        )
+    sections = []
+    for section in result:
+        if not isinstance(section, dict):
+            continue
+        modules = [m for m in section.get("modules") or [] if isinstance(m, dict)]
+        sections.append({
+            "id": str(section.get("id") or ""),
+            "title": str(section.get("name") or ""),
+            "modules": modules,
+        })
+    return sections
+
+
+def _ws_sections(course_id: int) -> list[dict]:
+    """Sections in the list_course_sections output shape (wstoken only)."""
+    return [
+        {
+            "id": section["id"],
+            "title": section["title"],
+            "file_count": len(section["modules"]),
+            "modules": section["modules"],
+        }
+        for section in _ws_course_sections(course_id)
+    ]
+
+
+def _ws_module_by_cmid(module_id: int):
+    """Find (course_id, module) for a course-module id across enrolled courses."""
+    for course in _ws_user_courses():
+        for section in _ws_course_sections(course["id"]):
+            for module in section["modules"]:
+                if str(module.get("id")) == str(module_id):
+                    return course["id"], module
+    return None, None
+
+
+def _ws_module_entry(module: dict) -> dict:
+    """Map a core_course_get_contents module to the list_section_files shape."""
+    modname = str(module.get("modname") or "")
+    entry = {
+        "name": str(module.get("name") or ""),
+        "url": str(module.get("url") or ""),
+        "type": str(module.get("modplural") or modname),
+        "modtype": modname,
+        "course_module_id": str(module.get("id") or ""),
+        "is_folder": modname == "folder",
+    }
+    contents = [
+        item for item in module.get("contents") or []
+        if isinstance(item, dict) and item.get("fileurl")
+    ]
+    if contents and not entry["url"]:
+        entry["url"] = str(contents[0]["fileurl"])
+    description = module.get("description")
+    if isinstance(description, str) and description.strip():
+        entry["description_html"] = description
+        entry["description"] = _html_text(description)
+        images = _images_in(BeautifulSoup(description, "html.parser"))
+        if images:
+            entry["images"] = images
+    return entry
+
+
+def _ws_folder_files(module_id: int) -> list[dict]:
+    """Files of a folder activity, located via mod_folder_get_folders_by_courses."""
+    courses = _ws_user_courses()
+    params = {f"courseids[{index}]": course["id"] for index, course in enumerate(courses)}
+    folders = moodle_ws("mod_folder_get_folders_by_courses", **params)
+    if not isinstance(folders, list):
+        raise MoodleError(
+            "mod_folder_get_folders_by_courses", "invalid_response",
+            "Moodle returned unexpected folder data.",
+        )
+    _course_id, module = _ws_module_by_cmid(module_id)
+    if module is None or module.get("modname") != "folder":
+        raise MoodleError(
+            "mod_folder_get_folders_by_courses", "not_found",
+            "No folder activity with this module id was found in your courses.",
+        )
+    files = []
+    for item in module.get("contents") or []:
+        if isinstance(item, dict) and item.get("fileurl"):
+            file_url = str(item["fileurl"])
+            files.append({
+                "name": str(item.get("filename")
+                            or os.path.basename(urlparse(file_url).path)),
+                "url": file_url,
+                "is_file": True,
+            })
+    return files
+
+
+def _ws_resolve_file_url(url: str) -> str:
+    """Resolve a module link or pluginfile URL to a direct pluginfile.php URL."""
+    url = _same_origin_url(url)
+    if "/pluginfile.php/" in url:
+        return url
+    id_match = re.search(r"(?:^|&)id=(\d+)", urlparse(url).query)
+    if not id_match:
+        raise ValueError(
+            "The URL is neither a pluginfile.php file URL nor a module link with an "
+            "id parameter."
+        )
+    _course_id, module = _ws_module_by_cmid(int(id_match.group(1)))
+    if module is None:
+        raise ValueError("Could not find the course module for this URL in your courses.")
+    for item in module.get("contents") or []:
+        if isinstance(item, dict) and item.get("fileurl"):
+            return _same_origin_url(str(item["fileurl"]))
+    raise ValueError(
+        "This module has no downloadable file (use list_folder_files for folder modules)."
+    )
+
+
+def _ws_add_token(url: str) -> str:
+    """Append/replace the wstoken as ?token= on a same-origin Moodle file URL."""
+    url = _same_origin_url(url)
+    parsed = urlparse(url)
+    query = [
+        (key, value)
+        for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+        if key not in ("token", "wstoken")
+    ]
+    query.append(("token", State.wstoken))
+    return parsed._replace(query=urlencode(query)).geturl()
+
+
+def _ws_download_bytes(url: str, max_bytes: int = 25_000_000):
+    """Download a Moodle file via its file URL plus the wstoken (no cookie)."""
+    import requests
+
+    file_url = _ws_add_token(_ws_resolve_file_url(url))
+    try:
+        response = requests.get(file_url, stream=True, timeout=60)
+    except requests.exceptions.RequestException as exc:
+        raise RuntimeError("Could not connect to Moodle.") from exc
+    if response.status_code in (401, 403):
+        response.close()
+        raise RuntimeError(
+            "Not authenticated. The wstoken is missing or invalid — sign in via the "
+            "QR code again."
+        )
+    if response.status_code != 200:
+        response.close()
+        raise RuntimeError(f"HTTP {response.status_code} while downloading the file.")
+    content = bytearray()
+    for chunk in response.iter_content(chunk_size=65536):
+        content.extend(chunk)
+        if len(content) > max_bytes:
+            response.close()
+            raise ValueError(f"File exceeds the {max_bytes}-byte limit.")
+    content_type = response.headers.get("Content-Type", "")
+    disposition = response.headers.get("Content-Disposition", "")
+    response.close()
+    filename_match = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)', disposition, re.I)
+    filename = unquote(filename_match.group(1)) if filename_match else ""
+    if not filename:
+        filename = unquote(os.path.basename(urlparse(file_url).path))
+    return bytes(content), filename or "download", content_type
+
+
+def _ws_calendar_events(start_ts: int, end_ts: int, courseid, eventids) -> list[dict]:
+    """Events via the REST core_calendar_get_calendar_events (wstoken only)."""
+    params = {
+        "options[timestart]": start_ts,
+        "options[timeend]": end_ts,
+        "options[userevents]": 1,
+        "options[siteevents]": 1,
+        "options[ignorehidden]": 1,
+    }
+    if courseid is not None:
+        params["events[courseids][0]"] = courseid
+    if eventids is not None:
+        for index, eventid in enumerate(eventids):
+            params[f"events[eventids][{index}]"] = eventid
+    result = moodle_ws("core_calendar_get_calendar_events", **params)
+    events = result.get("events") if isinstance(result, dict) else result
+    if not isinstance(events, list):
+        raise MoodleError(
+            "core_calendar_get_calendar_events", "invalid_response",
+            "Moodle returned unexpected calendar events.",
+        )
+    return [event for event in events if isinstance(event, dict)]
+
+
+def _ws_assignment(module_id: int):
+    """Locate an assignment module and its mod_assign_get_assignments entry."""
+    course_id, module = _ws_module_by_cmid(module_id)
+    if module is None or module.get("modname") != "assign":
+        raise MoodleError(
+            "mod_assign_get_assignments", "not_found",
+            "No assignment with this module id was found in your courses.",
+        )
+    result = moodle_ws("mod_assign_get_assignments", **{"courseids[0]": course_id})
+    courses = result.get("courses") if isinstance(result, dict) else None
+    if not isinstance(courses, list):
+        raise MoodleError(
+            "mod_assign_get_assignments", "invalid_response",
+            "Moodle returned unexpected assignment data.",
+        )
+    for course in courses:
+        if not isinstance(course, dict):
+            continue
+        for assignment in course.get("assignments") or []:
+            if isinstance(assignment, dict) and str(assignment.get("cmid")) == str(module_id):
+                return course_id, module, assignment
+    raise MoodleError(
+        "mod_assign_get_assignments", "not_found",
+        "Moodle did not return this assignment via mod_assign_get_assignments.",
+    )
+
+
+def _ws_submission_files(assignment_id: int) -> list[dict]:
+    try:
+        result = moodle_ws("mod_assign_get_submission_status", assignmentid=assignment_id)
+    except MoodleError:
+        return []
+    files = []
+    if isinstance(result, dict) and isinstance(result.get("submission"), dict):
+        for plugin in result["submission"].get("plugins") or []:
+            if not isinstance(plugin, dict) or plugin.get("type") != "file":
+                continue
+            for filearea in plugin.get("fileareas") or []:
+                if not isinstance(filearea, dict):
+                    continue
+                for item in filearea.get("files") or []:
+                    if isinstance(item, dict) and item.get("fileurl"):
+                        files.append({
+                            "name": str(item.get("filename") or ""),
+                            "url": str(item["fileurl"]),
+                            "role": "submission",
+                        })
+    return files
+
+
+def _ws_assignment_details(module_id: int) -> dict:
+    _course_id, module, assignment = _ws_assignment(module_id)
+    assignment_id = int(assignment.get("id"))
+    intro = str(assignment.get("intro") or "")
+    details = {
+        "module_id": module_id,
+        "title": str(assignment.get("name") or module.get("name") or ""),
+        "description": _html_text(intro),
+        "description_html": intro,
+        "images": _images_in(BeautifulSoup(intro, "html.parser")),
+        "status": {},
+        "files": [],
+        "criteria": [],
+        "grading_criteria_links": [],
+    }
+    try:
+        status_result = moodle_ws(
+            "mod_assign_get_submission_status", assignmentid=assignment_id
+        )
+    except MoodleError:
+        status_result = None
+    if isinstance(status_result, dict) and isinstance(status_result.get("submission"), dict):
+        submission = status_result["submission"]
+        details["status"] = {
+            key: submission.get(key)
+            for key in ("status", "graded", "timemodified", "lastmodified")
+            if submission.get(key) is not None
+        }
+    details["files"] = _ws_submission_files(assignment_id)
+    return details
+
+
+def _ws_upload_assignment_file(
+    module_id: int, local_path: str, file_size: int, replace_existing: bool
+) -> str:
+    """Save a local file as an assignment draft via the REST API (never submits)."""
+    import requests
+
+    _course_id, _module, assignment = _ws_assignment(module_id)
+    assignment_id = int(assignment.get("id"))
+    existing = _ws_submission_files(assignment_id)
+    if existing and not replace_existing:
+        raise RuntimeError(
+            "This assignment already has submitted file(s). Set "
+            "replace_existing=true only if you intend to replace its file list."
+        )
+    with open(local_path, "rb") as file_handle:
+        response = requests.post(
+            f"{State.base_url}/webservice/upload.php",
+            params={"token": State.wstoken},
+            files={"file_1": (os.path.basename(local_path), file_handle)},
+            timeout=120,
+        )
+    if response.status_code >= 400:
+        raise RuntimeError(
+            f"Moodle's web-service upload endpoint returned HTTP {response.status_code}."
+        )
+    try:
+        uploaded = response.json()
+    except ValueError as exc:
+        raise RuntimeError("Moodle returned an unexpected upload response.") from exc
+    if isinstance(uploaded, dict) and uploaded.get("error"):
+        raise RuntimeError(str(uploaded["error"]))
+    if not isinstance(uploaded, list) or not uploaded:
+        raise RuntimeError("Moodle returned an unexpected upload response.")
+    try:
+        draft_item_id = int(uploaded[0].get("itemid"))
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("Moodle returned an invalid upload item id.") from exc
+    if draft_item_id <= 0:
+        raise RuntimeError("Moodle returned an invalid upload item id.")
+    warnings = moodle_ws(
+        "mod_assign_save_submission",
+        assignmentid=assignment_id,
+        **{"plugindata[files_filemanager]": draft_item_id},
+    )
+    if warnings:
+        raise RuntimeError(
+            "Moodle uploaded the file but could not save the draft: "
+            + json.dumps(warnings, ensure_ascii=False)
+        )
+    return json.dumps({
+        "module_id": module_id,
+        "filename": os.path.basename(local_path),
+        "bytes": file_size,
+        "saved_as_draft": True,
+        "submitted_for_grading": False,
+        "message": "Draft saved. Review it in Moodle and submit it for grading there.",
+    }, ensure_ascii=False)
 
 
 def parse_iso_datetime(value: str, parameter: str = "time") -> datetime:
@@ -1467,7 +2066,9 @@ def _register_calendar_tools(server, client=None) -> None:
                     "eventids", "All event ids must be positive integers."
                 )
 
-            if eventids is not None:
+            if State.wstoken:
+                events = _ws_calendar_events(start_ts, end_ts, courseid, eventids)
+            elif eventids is not None:
                 events = []
                 for eventid in eventids:
                     result = client.moodle_call(
@@ -1595,17 +2196,7 @@ def _register_calendar_tools(server, client=None) -> None:
                     "duration_minutes", "Must be a non-negative integer."
                 )
 
-            changes: dict[str, str | int] = {
-                "name": name.strip(),
-                "description[text]": description or "",
-                "eventtype": eventtype,
-                "courseid": courseid or 0,
-                "duration": 2 if duration_minutes else 0,
-            }
-            if duration_minutes:
-                changes["timedurationminutes"] = duration_minutes
-            if eventtype == "group":
-                changes["groupid"] = groupid
+            repeats = None
             if repeat is not None:
                 if not isinstance(repeat, dict):
                     raise ToolValidationError("repeat", "Must be an object.")
@@ -1626,8 +2217,62 @@ def _register_calendar_tools(server, client=None) -> None:
                 if period_minutes != 7 * 24 * 60:
                     raise ToolValidationError(
                         "repeat.period_minutes",
-                        "Moodle's calendar form supports weekly repeats only.",
+                        "Weekly repeats only (7*24*60 minutes).",
                     )
+
+            if State.wstoken:
+                params: dict[str, str | int] = {
+                    "events[0][name]": name.strip(),
+                    "events[0][description]": description or "",
+                    "events[0][eventtype]": eventtype,
+                    "events[0][timestart]": start_ts,
+                    "events[0][duration]": duration_minutes * 60,
+                }
+                if eventtype in ("course", "group"):
+                    params["events[0][courseid]"] = courseid
+                if eventtype == "group":
+                    params["events[0][groupid]"] = groupid
+                if repeats is not None:
+                    params["events[0][repeats]"] = repeats
+                result = moodle_ws("core_calendar_create_calendar_events", **params)
+                created_list = (
+                    result.get("events") if isinstance(result, dict) else result
+                )
+                created = (
+                    created_list[0]
+                    if isinstance(created_list, list)
+                    and created_list
+                    and isinstance(created_list[0], dict)
+                    else {}
+                )
+                if created.get("id") is None:
+                    raise MoodleError(
+                        "core_calendar_create_calendar_events",
+                        "invalid_response",
+                        "Moodle did not return the id of the created event.",
+                    )
+                return _output_event({
+                    **created,
+                    "name": created.get("name", name.strip()),
+                    "description": created.get("description", description or ""),
+                    "timestart": created.get("timestart", start_ts),
+                    "duration": created.get("duration", duration_minutes * 60),
+                    "eventtype": created.get("eventtype", eventtype),
+                    "courseid": created.get("courseid", courseid),
+                })
+
+            changes: dict[str, str | int] = {
+                "name": name.strip(),
+                "description[text]": description or "",
+                "eventtype": eventtype,
+                "courseid": courseid or 0,
+                "duration": 2 if duration_minutes else 0,
+            }
+            if duration_minutes:
+                changes["timedurationminutes"] = duration_minutes
+            if eventtype == "group":
+                changes["groupid"] = groupid
+            if repeats is not None:
                 changes["repeat"] = 1
                 changes["repeats"] = repeats
 
@@ -1703,6 +2348,18 @@ def _register_calendar_tools(server, client=None) -> None:
                 changes["duration"] = 2 if duration_minutes else 0
                 if duration_minutes:
                     changes["timedurationminutes"] = duration_minutes
+            if State.wstoken:
+                params: dict[str, str | int] = {"events[0][eventid]": eventid}
+                if name is not None:
+                    params["events[0][name]"] = name.strip()
+                if description is not None:
+                    params["events[0][description]"] = description
+                if start_ts is not None:
+                    params["events[0][timestart]"] = start_ts
+                if duration_minutes is not None:
+                    params["events[0][duration]"] = duration_minutes * 60
+                moodle_ws("core_calendar_update_calendar_events", **params)
+                return {"updated": True, "eventid": eventid}
             result = client.moodle_call(
                 "core_calendar_get_calendar_event_by_id",
                 {"eventid": eventid},
@@ -1732,10 +2389,16 @@ def _register_calendar_tools(server, client=None) -> None:
         Moodle checks your account's calendar permissions before deleting it."""
         try:
             _positive_integer(eventid, "eventid")
-            client.moodle_call(
-                "core_calendar_delete_calendar_events",
-                {"events": [{"eventid": eventid, "repeat": False}]},
-            )
+            if State.wstoken:
+                moodle_ws(
+                    "core_calendar_delete_calendar_events",
+                    **{"events[0][eventid]": eventid, "events[0][repeat]": 0},
+                )
+            else:
+                client.moodle_call(
+                    "core_calendar_delete_calendar_events",
+                    {"events": [{"eventid": eventid, "repeat": False}]},
+                )
             return {"deleted": True, "eventid": eventid}
         except Exception as exc:
             return _calendar_tool_error("delete_calendar_event", exc)
@@ -1800,7 +2463,10 @@ class MCPServerThread(threading.Thread):
                     "The access log does not include cookies, arguments, or Moodle content.\n"
                     "If a tool returns {'error': ...}, show that message to the user. "
                     "A 'Not authenticated' / HTTP 401 error means the Moodle session "
-                    "cookie has expired and must be updated in the UI."
+                    "cookie has expired and must be updated in the UI. When signed in "
+                    "with a web-service token (wstoken), tools use Moodle's REST API; an "
+                    "'invalidtoken' error means the token was revoked — sign in again "
+                    "via the QR code."
                 ),
             )
             register_tools(server)
@@ -1843,6 +2509,8 @@ def register_tools(server):
         The integer 'id' values are what you pass as course_id to
         list_course_sections and list_section_files."""
         try:
+            if State.wstoken:
+                return json.dumps(_ws_user_courses(), ensure_ascii=False, indent=2)
             return json.dumps(parse_courses(fetch_dashboard()), ensure_ascii=False, indent=2)
         except Exception as e:  # noqa: BLE001
             return json.dumps({"error": str(e)}, ensure_ascii=False)
@@ -1869,8 +2537,14 @@ def register_tools(server):
         files/activities it contains). Pass a section 'id' to list_section_files
         to see its files."""
         try:
-            data = fetch_course(course_id)
-            sections = extract_course_sections(data)
+            if State.wstoken:
+                sections = [
+                    {"id": s["id"], "title": s["title"], "file_count": s["file_count"]}
+                    for s in _ws_sections(course_id)
+                ]
+            else:
+                data = fetch_course(course_id)
+                sections = extract_course_sections(data)
             return json.dumps({"course_id": course_id, "sections": sections},
                               ensure_ascii=False, indent=2)
         except Exception as e:  # noqa: BLE001
@@ -1903,6 +2577,15 @@ def register_tools(server):
         sub-folders: pass their 'course_module_id' to list_folder_files to see the
         files inside them."""
         try:
+            if State.wstoken:
+                for section in _ws_sections(course_id):
+                    if section["id"] == str(section_id):
+                        files = [_ws_module_entry(m) for m in section["modules"]]
+                        return json.dumps(
+                            {"course_id": course_id, "section_id": section_id,
+                             "files": files},
+                            ensure_ascii=False, indent=2)
+                raise RuntimeError(f"Section {section_id} not found in this course.")
             data = fetch_course(course_id)
             files = extract_section_files(data, section_id)
             return json.dumps({"course_id": course_id, "section_id": section_id,
@@ -1934,6 +2617,21 @@ def register_tools(server):
         On failure returns {"error": "..."} — e.g. 'HTTP 401' if the session
         cookie expired, or a message if the URL could not be resolved."""
         try:
+            if State.wstoken:
+                content, resolved_name, content_type = _ws_download_bytes(
+                    url, max_bytes=500_000_000)
+                name = filename or resolved_name or "download.bin"
+                name = re.sub(r"[^A-Za-z0-9._-]", "_", name)
+                directory = save_dir if save_dir else "."
+                os.makedirs(directory, exist_ok=True)
+                path = os.path.join(directory, name)
+                with open(path, "wb") as f:
+                    f.write(content)
+                return json.dumps({
+                    "saved_to": path,
+                    "bytes": len(content),
+                    "content_type": content_type,
+                }, ensure_ascii=False)
             s = _session()
             real_url = _resolve_file_url(s, url)
             r = _get_moodle(s, real_url)
@@ -1980,7 +2678,10 @@ def register_tools(server):
 
         Each file's 'url' can be passed directly to download_file."""
         try:
-            files = fetch_folder_files(module_id)
+            if State.wstoken:
+                files = _ws_folder_files(module_id)
+            else:
+                files = fetch_folder_files(module_id)
             return json.dumps({"module_id": module_id, "files": files},
                               ensure_ascii=False, indent=2)
         except Exception as e:  # noqa: BLE001
@@ -1996,7 +2697,14 @@ def register_tools(server):
         resources, and folders.
         """
         try:
-            sections = extract_course_contents(fetch_course(course_id))
+            if State.wstoken:
+                sections = [
+                    {"id": s["id"], "title": s["title"],
+                     "activities": [_ws_module_entry(m) for m in s["modules"]]}
+                    for s in _ws_sections(course_id)
+                ]
+            else:
+                sections = extract_course_contents(fetch_course(course_id))
             return json.dumps({"course_id": course_id, "sections": sections},
                               ensure_ascii=False, indent=2)
         except Exception as e:  # noqa: BLE001
@@ -2015,7 +2723,10 @@ def register_tools(server):
         try:
             if max_chars < 1 or max_chars > 100000:
                 raise ValueError("max_chars must be between 1 and 100000.")
-            content, filename = _download_moodle_bytes(url)
+            if State.wstoken:
+                content, filename, _content_type = _ws_download_bytes(url)
+            else:
+                content, filename = _download_moodle_bytes(url)
             text = extract_file_text(content, filename)
             return json.dumps({
                 "filename": filename,
@@ -2037,6 +2748,9 @@ def register_tools(server):
         try:
             if module_id <= 0:
                 raise ValueError("module_id must be a positive integer.")
+            if State.wstoken:
+                return json.dumps(
+                    _ws_assignment_details(module_id), ensure_ascii=False, indent=2)
             page = _get(
                 f"{State.base_url}/mod/assign/view.php?id={module_id}"
             ).text
@@ -2073,6 +2787,9 @@ def register_tools(server):
                 raise ValueError("The selected file is empty.")
             if file_size > 50_000_000:
                 raise ValueError("Files larger than 50 MB cannot be uploaded.")
+            if State.wstoken:
+                return _ws_upload_assignment_file(
+                    module_id, local_path, file_size, replace_existing)
             if not State.cookie:
                 raise RuntimeError(
                     "Sign in to Moodle or enter a valid Moodle session cookie first."
@@ -2284,8 +3001,8 @@ class App:
     def __init__(self, root: tk.Tk):
         self.root = root
         root.title("Moodle MCP Server")
-        root.geometry("560x520")
-        root.minsize(480, 450)
+        root.geometry("560x620")
+        root.minsize(480, 540)
 
         tk.Label(root,
                  text="Moodle session cookie — paste 'MoodleSession=…' or just the raw value:",
@@ -2315,7 +3032,40 @@ class App:
             fg="#666",
             wraplength=530,
             justify="left").pack(fill="x", padx=12, pady=(4, 0))
-        self.status = tk.Label(root, text="No cookie set.", anchor="w", fg="#555")
+
+        tk.Label(
+            root,
+            text="Web-service token (wstoken) via QR code — additional sign-in: paste the "
+                 "QR login link from the Moodle app (moodlemobile://…?qrlogin=…&userid=…). "
+                 "It is shown in plain text and redeemed automatically, like the cookie:",
+            anchor="w",
+            wraplength=530,
+            justify="left").pack(fill="x", padx=12, pady=(8, 2))
+        token_frame = tk.Frame(root)
+        token_frame.pack(fill="x", padx=12)
+        self.token_var = tk.StringVar()
+        self.token_entry = tk.Entry(
+            token_frame, textvariable=self.token_var, font=("TkDefaultFont", 10))
+        self.token_entry.pack(side="left", fill="x", expand=True)
+        self.paste_token_btn = tk.Button(
+            token_frame, text="Paste", command=self._paste_token)
+        self.paste_token_btn.pack(side="left", padx=6)
+        self.forget_token_btn = tk.Button(
+            token_frame, text="Forget", command=self._forget_token)
+        self.forget_token_btn.pack(side="left", padx=6)
+        tk.Label(
+            root,
+            text="The wstoken is obtained only via the QR code. QR login keys are "
+                 "single-use, expire after a few minutes and are bound to the public IP "
+                 "of the device that generated the QR code (same WLAN/NAT as this PC "
+                 "required), so paste a fresh QR link. The resulting wstoken is stored in "
+                 "a local config file and stays valid until revoked. When a wstoken is "
+                 "set, tools use Moodle's REST web services.",
+            anchor="w",
+            fg="#666",
+            wraplength=530,
+            justify="left").pack(fill="x", padx=12, pady=(2, 0))
+        self.status = tk.Label(root, text="No credentials set.", anchor="w", fg="#555")
         self.status.pack(fill="x", padx=12, pady=(6, 0))
 
         info_frame = tk.Frame(root)
@@ -2374,15 +3124,25 @@ class App:
         self._access_log_sequence = 0
 
         self.cookie_var.trace_add("write", lambda *_: self._on_cookie_change())
+        self.token_var.trace_add("write", lambda *_: self._on_token_change())
         self.server_thread = None
         self.uvicorn_server = None
         self.endpoint_url = ""
         self.network_enabled = False
         self.restart_after_stop = False
         self.cookie_check_after_id = None
+        self.token_check_after_id = None
         self.browser_login_thread = None
         self.browser_login_cancel = None
+        self.token_login_thread = None
         self.root.after(500, self._append_access_logs)
+
+        saved_token = _load_saved_wstoken()
+        if saved_token:
+            State.wstoken = saved_token
+            self.status.config(text="Checking saved wstoken …", fg="#0366d6")
+            self._log("Found a saved wstoken; checking it against Moodle.")
+            self.root.after(700, self._check_saved_token)
 
     def _log(self, msg: str):
         self.log_text.config(state="normal")
@@ -2402,6 +3162,133 @@ class App:
             self.cookie_var.set(self.root.clipboard_get().strip())
         except tk.TclError:
             pass
+
+    def _paste_token(self):
+        try:
+            self.token_var.set(self.root.clipboard_get().strip())
+        except tk.TclError:
+            pass
+
+    def _credentials(self) -> list[str]:
+        parts = []
+        if State.token_user:
+            parts.append(f"wstoken ({State.token_user})")
+        if State.logged_in_user:
+            parts.append(f"cookie ({State.logged_in_user})")
+        return parts
+
+    def _update_start_btn(self):
+        if self.server_thread is None:
+            self.start_btn.config(
+                state="normal"
+                if (State.logged_in_user or State.token_user)
+                else "disabled")
+
+    def _refresh_auth_ui(self):
+        creds = self._credentials()
+        if creds:
+            self.status.config(
+                text="Signed in via " + " + ".join(creds), fg="#1a7f3b")
+            names = []
+            if State.token_user:
+                names.append(State.token_user)
+            if State.logged_in_user:
+                names.append(State.logged_in_user)
+            self.logged_in_label.config(text="Logged in as:  " + " / ".join(names))
+        else:
+            self.status.config(text="No valid credentials set.", fg="#555")
+            self.logged_in_label.config(text="Logged in as:  —")
+        self._update_start_btn()
+
+    def _on_token_change(self, *_):
+        """Auto-redeem a pasted QR login link, debounced like the cookie check."""
+        if self.token_check_after_id is not None:
+            self.root.after_cancel(self.token_check_after_id)
+            self.token_check_after_id = None
+        if not self.token_var.get().strip():
+            return
+        self.status.config(text="Redeeming QR login automatically …", fg="#0366d6")
+        self.token_check_after_id = self.root.after(700, self._start_token_login)
+
+    def _start_token_login(self):
+        self.token_check_after_id = None
+        value = self.token_var.get().strip()
+        if not value or (self.token_login_thread and self.token_login_thread.is_alive()):
+            return
+        self.status.config(text="Redeeming QR login …", fg="#0366d6")
+        self._log("QR sign-in started.")
+        self.token_login_thread = threading.Thread(
+            target=self._token_login_worker, args=(value,), daemon=True)
+        self.token_login_thread.start()
+
+    def _token_login_worker(self, value):
+        token = ""
+        who = ""
+        error = None
+        try:
+            # The wstoken is obtained only via the QR login code.
+            parsed = parse_qr_login(value)
+            token = exchange_qr_login(parsed["qrlogin"], parsed["userid"])
+            if not token:
+                raise ValueError("No token received.")
+            State.wstoken = token
+            info = ws_site_info()
+            who = str(info.get("fullname") or info.get("username") or "?")
+            State.token_user = who
+            _save_wstoken(token)
+        except Exception as e:  # noqa: BLE001
+            error = str(e)
+            State.wstoken = ""
+            State.token_user = ""
+
+        def done():
+            self.token_login_thread = None
+            self._refresh_auth_ui()
+            if error:
+                self.status.config(
+                    text="QR sign-in failed: " + error, fg="#c62828")
+                self._log("QR sign-in failed: " + error)
+            else:
+                self._log(f"Web-service token valid — logged in as {who}")
+                self._maybe_auto_start_server()
+
+        try:
+            self.root.after(0, done)
+        except tk.TclError:
+            pass
+
+    def _check_saved_token(self):
+        """Validate the wstoken loaded from the local config file at startup."""
+        if not State.wstoken:
+            return
+        self.status.config(text="Checking saved wstoken …", fg="#0366d6")
+
+        def worker():
+            try:
+                info = ws_site_info()
+                who = str(info.get("fullname") or info.get("username") or "?")
+                State.token_user = who
+                self.root.after(0, lambda: (
+                    self._refresh_auth_ui(),
+                    self._log(f"Saved wstoken valid — logged in as {who}"),
+                    self._maybe_auto_start_server()))
+            except Exception as e:  # noqa: BLE001
+                State.wstoken = ""
+                State.token_user = ""
+                _clear_saved_wstoken()
+                self.root.after(0, lambda: (
+                    self._refresh_auth_ui(),
+                    self._log("Saved wstoken check failed: " + str(e))))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _forget_token(self):
+        State.wstoken = ""
+        State.token_user = ""
+        _clear_saved_wstoken()
+        self.token_var.set("")
+        self._log("Saved wstoken forgotten.")
+        self._refresh_auth_ui()
 
     def _start_browser_login(self):
         if self.browser_login_thread and self.browser_login_thread.is_alive():
@@ -2510,23 +3397,23 @@ class App:
     def _on_cookie_change(self, *_):
         State.cookie = _normalize_cookie(self.cookie_var.get())
         State.logged_in_user = ""
-        self.logged_in_label.config(text="Logged in as:  —")
-        if self.server_thread is None:
-            self.start_btn.config(state="disabled")
+        self._refresh_auth_ui()
         if self.cookie_check_after_id is not None:
             self.root.after_cancel(self.cookie_check_after_id)
             self.cookie_check_after_id = None
         if not State.cookie:
-            self.status.config(text="No cookie set.", fg="#555")
+            if not State.token_user:
+                self.status.config(text="No credentials set.", fg="#555")
             return
-        self.status.config(text="Checking Moodle session automatically …", fg="#0366d6")
+        self.status.config(text="Checking Moodle session cookie …", fg="#0366d6")
         self.cookie_check_after_id = self.root.after(700, self._check_cookie)
 
     def _check_cookie(self):
         """Verify the cookie by loading the dashboard in a background thread."""
         self.cookie_check_after_id = None
         if not State.cookie:
-            self.status.config(text="No cookie set.", fg="#555")
+            if not State.token_user:
+                self.status.config(text="No credentials set.", fg="#555")
             return
         checked_cookie = State.cookie
         self.status.config(text="Checking cookie …", fg="#0366d6")
@@ -2545,30 +3432,22 @@ class App:
                     return
                 State.logged_in_user = ""
                 self.root.after(0, lambda: (
-                    self.status.config(text="Cookie not valid.", fg="#c62828"),
-                    self.logged_in_label.config(text="Logged in as:  —"),
-                    self.start_btn.config(state="disabled") if self.server_thread is None else None,
+                    self._refresh_auth_ui(),
+                    self.status.config(text="Cookie not valid: " + str(e), fg="#c62828"),
                     self._log("Cookie check failed: " + str(e))))
             except Exception as e:  # noqa: BLE001
                 if State.cookie != checked_cookie:
                     return
                 State.logged_in_user = ""
                 self.root.after(0, lambda: (
+                    self._refresh_auth_ui(),
                     self.status.config(text=f"Check error: {e}", fg="#c62828"),
-                    self.logged_in_label.config(text="Logged in as:  —"),
-                    self.start_btn.config(state="disabled") if self.server_thread is None else None,
                     self._log(f"Cookie check error: {e}")))
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _cookie_check_succeeded(self, who):
-        self.status.config(
-            text=f"Cookie valid — logged in as {who}",
-            fg="#1a7f3b")
-        self.logged_in_label.config(
-            text=f"Logged in as:  {who}" if who != "?" else "Logged in as:  ?")
-        if self.server_thread is None:
-            self.start_btn.config(state="normal")
+        self._refresh_auth_ui()
         self._log(f"Cookie check OK: logged in as {who}")
         self._maybe_auto_start_server()
 
@@ -2578,7 +3457,7 @@ class App:
     def _maybe_auto_start_server(self):
         if (
             self.auto_start_var.get()
-            and State.logged_in_user
+            and (State.logged_in_user or State.token_user)
             and self.server_thread is None
         ):
             self._log("Auto start enabled; starting MCP server.")
@@ -2593,6 +3472,8 @@ class App:
         self.start_btn.config(text="Stop server", state="normal")
         self.paste_cookie_btn.config(state="disabled")
         self.browser_login_btn.config(state="disabled")
+        self.paste_token_btn.config(state="disabled")
+        self.forget_token_btn.config(state="disabled")
         self.network_btn.config(state="normal")
         self.port_dropdown.config(state="disabled")
         self._log(f"Starting MCP server on {display_host}:{port} …")
@@ -2664,13 +3545,15 @@ class App:
         self.uvicorn_server = None
         self.start_btn.config(
             text="Start server",
-            state="normal" if State.logged_in_user else "disabled")
+            state="normal" if (State.logged_in_user or State.token_user) else "disabled")
         self.paste_cookie_btn.config(state="normal")
         self.browser_login_btn.config(
             state=(
                 "disabled"
                 if self.browser_login_thread and self.browser_login_thread.is_alive()
                 else "normal"))
+        self.paste_token_btn.config(state="normal")
+        self.forget_token_btn.config(state="normal")
         self.port_dropdown.config(state="readonly")
         self.port_label.config(text="—")
         self.url_label.config(text="MCP endpoint:  —")
@@ -2687,13 +3570,15 @@ class App:
         self.restart_after_stop = False
         self.start_btn.config(
             text="Start server",
-            state="normal" if State.logged_in_user else "disabled")
+            state="normal" if (State.logged_in_user or State.token_user) else "disabled")
         self.paste_cookie_btn.config(state="normal")
         self.browser_login_btn.config(
             state=(
                 "disabled"
                 if self.browser_login_thread and self.browser_login_thread.is_alive()
                 else "normal"))
+        self.paste_token_btn.config(state="normal")
+        self.forget_token_btn.config(state="normal")
         self.port_dropdown.config(state="readonly")
         self.port_label.config(text="—")
         self.url_label.config(text="MCP endpoint:  —")
