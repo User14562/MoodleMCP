@@ -294,6 +294,71 @@ def _images_in(node) -> list:
     ]
 
 
+# Below this many non-whitespace characters a PDF is treated as scanned/image-only.
+_PDF_MIN_TEXT_CHARS = 20
+
+
+def _pdf_text_pypdf(content: bytes) -> str:
+    """Extract the embedded text layer of a PDF with pypdf."""
+    try:
+        from pypdf import PdfReader
+    except ImportError as exc:
+        raise RuntimeError(
+            "PDF text extraction requires pypdf. Install it with: pip install pypdf"
+        ) from exc
+    reader = PdfReader(BytesIO(content))
+    return "\n".join(page.extract_text() or "" for page in reader.pages)
+
+
+def _pdf_ocr_text(content: bytes) -> str:
+    """OCR a scanned PDF (pages without a usable text layer).
+
+    Rasterizes each page with PyMuPDF (pymupdf — pure wheel, preferred) or
+    pdf2image (needs poppler), then OCRs the page images with pytesseract
+    (needs the Tesseract engine installed on the system).
+    """
+    try:
+        import pytesseract
+        from PIL import Image
+    except ImportError as exc:
+        raise RuntimeError(
+            "This PDF has no text layer (scanned images). OCR needs Pillow and "
+            "pytesseract plus the Tesseract engine, and a PDF rasterizer: "
+            "pip install pymupdf Pillow pytesseract"
+        ) from exc
+    try:
+        import pymupdf
+    except ImportError:
+        pymupdf = None
+    try:
+        if pymupdf is not None:
+            pages_text = []
+            with pymupdf.open(stream=content, filetype="pdf") as doc:
+                for page in doc:
+                    pixmap = page.get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False)
+                    image = Image.open(BytesIO(pixmap.tobytes("png")))
+                    pages_text.append(pytesseract.image_to_string(image))
+            return "\n".join(pages_text)
+        try:
+            from pdf2image import convert_from_bytes
+        except ImportError as exc:
+            raise RuntimeError(
+                "This PDF has no text layer (scanned images). Rasterizing its pages "
+                "needs pymupdf (pip install pymupdf) or pdf2image plus poppler."
+            ) from exc
+        images = convert_from_bytes(content, dpi=200)
+        return "\n".join(pytesseract.image_to_string(image) for image in images)
+    except Exception as exc:
+        if "tesseractnotfound" in type(exc).__name__.lower() or "tesseract" in str(exc).lower():
+            raise RuntimeError(
+                "This PDF has no text layer (scanned images) and the Tesseract OCR "
+                "engine was not found. Install Tesseract OCR (e.g. the 'Tesseract OCR' "
+                "UB Mannheim installer on Windows) and make sure tesseract.exe is on "
+                "PATH, or provide a PDF with a real text layer."
+            ) from exc
+        raise
+
+
 def extract_file_text(content: bytes, filename: str) -> str:
     """Extract text from common document formats without writing the file to disk."""
     extension = os.path.splitext(filename.lower())[1]
@@ -302,14 +367,16 @@ def extract_file_text(content: bytes, filename: str) -> str:
     if extension in {".html", ".htm"}:
         return _html_text(content.decode("utf-8", errors="replace"))
     if extension == ".pdf":
-        try:
-            from pypdf import PdfReader
-        except ImportError as exc:
-            raise RuntimeError(
-                "PDF text extraction requires pypdf. Install it with: pip install pypdf"
-            ) from exc
-        reader = PdfReader(BytesIO(content))
-        return "\n".join(page.extract_text() or "" for page in reader.pages)
+        text = _pdf_text_pypdf(content)
+        if len(text.strip()) < _PDF_MIN_TEXT_CHARS:
+            # Scanned/image-only PDF: pypdf finds no text, fall back to OCR.
+            _LOGGER.info(
+                "PDF %r has no text layer (%d chars); falling back to OCR.",
+                filename, len(text.strip()))
+            ocr_text = _pdf_ocr_text(content)
+            if len(ocr_text.strip()) > len(text.strip()):
+                text = ocr_text
+        return text
     if extension in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"}:
         try:
             from PIL import Image
@@ -1192,8 +1259,28 @@ def _ws_folder_files(module_id: int) -> list[dict]:
     )
 
 
-def _ws_resolve_file_url(url: str) -> str:
-    """Resolve a module link or pluginfile URL to a direct pluginfile.php URL."""
+def _ws_resolve_file_url(url: str = "", module_id: int | None = None) -> str:
+    """Resolve a course-module id, a module link or a pluginfile URL to a direct
+    pluginfile.php URL. Prefer module_id (the course_module_id from the listing
+    tools) over a URL."""
+    if module_id is not None:
+        module_id = _positive_integer(module_id, "module_id")
+        _course_id, module = _ws_module_by_cmid(module_id)
+        if module is None:
+            raise ValueError(
+                f"No course module with id {module_id} was found in your courses — "
+                "pass the numeric 'course_module_id' from list_section_files / "
+                "list_course_contents, not a URL.")
+        for item in module.get("contents") or []:
+            if isinstance(item, dict) and item.get("fileurl"):
+                return _same_origin_url(str(item["fileurl"]))
+        raise ValueError(
+            "This module has no downloadable file (for folder modules, list the "
+            "files with list_folder_files and pass one of their urls).")
+    if not url or not str(url).strip():
+        raise ValueError(
+            "Pass either 'module_id' (the numeric course_module_id from the listing "
+            "tools) or 'url' (a file url from list_folder_files).")
     url = _same_origin_url(url)
     if "/pluginfile.php/" in url:
         return url
@@ -1227,8 +1314,10 @@ def _ws_add_token(url: str) -> str:
     return parsed._replace(query=urlencode(query)).geturl()
 
 
-def _ws_download_bytes(url: str, max_bytes: int = 25_000_000):
-    """Download a Moodle file via its file URL plus the wstoken (no cookie)."""
+def _ws_download_bytes(url: str = "", module_id: int | None = None,
+                       max_bytes: int = 25_000_000):
+    """Download a Moodle file via its file URL (or course-module id) plus the
+    wstoken (no cookie)."""
     import requests
 
     if not State.wstoken:
@@ -1236,7 +1325,7 @@ def _ws_download_bytes(url: str, max_bytes: int = 25_000_000):
             "No web-service token is set. Enter the Moodle session key in the "
             "server window; the wstoken is created automatically via the profile QR code."
         )
-    file_url = _ws_add_token(_ws_resolve_file_url(url))
+    file_url = _ws_add_token(_ws_resolve_file_url(url, module_id=module_id))
     try:
         response = requests.get(file_url, stream=True, timeout=60)
     except requests.exceptions.RequestException as exc:
@@ -1550,8 +1639,24 @@ def _calendar_tool_error(tool_name: str, error: Exception) -> dict:
 
 
 def _positive_integer(value, parameter: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ToolValidationError(parameter, "Must be a positive integer.")
+    """Validate an id argument: a positive integer (numeric strings are accepted).
+
+    URL- or path-like values are rejected with a hint to pass the numeric id
+    from the listing tools instead — tools take ids, not URLs."""
+    if isinstance(value, bool):
+        raise ToolValidationError(parameter, "Must be a positive integer id.")
+    if isinstance(value, str) and value.strip().isdigit():
+        value = int(value.strip())
+    if not isinstance(value, int) or value <= 0:
+        if isinstance(value, str) and re.search(r"[/:\\]", value):
+            raise ToolValidationError(
+                parameter,
+                f"'{parameter}' must be the numeric id returned by the listing tools "
+                f"(e.g. the 'id' from list_courses, or 'course_module_id' from "
+                f"list_section_files) — not a URL or file path. "
+                f"Received: {value[:100]!r}",
+            )
+        raise ToolValidationError(parameter, "Must be a positive integer id.")
     return value
 
 
@@ -1585,13 +1690,9 @@ def _register_calendar_tools(server) -> None:
                 raise ToolValidationError("eventtype", "Must be user, course, or site.")
             if courseid is not None:
                 _positive_integer(courseid, "courseid")
-            if eventids is not None and any(
-                isinstance(item, bool) or not isinstance(item, int) or item <= 0
-                for item in eventids
-            ):
-                raise ToolValidationError(
-                    "eventids", "All event ids must be positive integers."
-                )
+            if eventids is not None:
+                for item in eventids:
+                    _positive_integer(item, "eventids")
 
             events = _ws_calendar_events(start_ts, end_ts, courseid, eventids)
             if eventtype is not None:
@@ -1837,12 +1938,18 @@ class MCPServerThread(threading.Thread):
                     "use list_course_sections and list_section_files. Modules with "
                     "type='folder' are sub-folders: call list_folder_files(module_id=...) "
                     "on them to list the files they contain.\n"
-                    "3. Call download_file(url=..., save_dir=...) with a file url from "
-                    "the results above to save it to disk; pass save_dir to choose where "
-                    "the file is stored (it is created if it does not exist).\n"
-                    "4. Use read_file_text(url=...) for supported text extraction, and "
+                    "3. Call download_file(module_id=..., save_dir=...) with the numeric "
+                    "'course_module_id' from the results above to save a file to disk; "
+                    "pass save_dir to choose where the file is stored (it is created if "
+                    "it does not exist). Only for files listed by list_folder_files, pass "
+                    "url=... with the file's 'url' instead.\n"
+                    "4. Use read_file_text(module_id=...) (or url=... for folder files) "
+                    "for supported text extraction, and "
                     "get_assignment_details(module_id=...) for assignment instructions, "
                     "visible submission status, files and rubric criteria.\n"
+                    "All id arguments (course_id, section_id, module_id, eventid) must be "
+                    "the numeric ids returned by the listing tools — never pass a URL or "
+                    "a file path where an id is expected, and never invent URLs.\n"
                     "5. upload_assignment_file(module_id=..., file_path=...) saves a "
                     "file as a draft only; it never submits the assignment for grading. "
                     "Moodle still enforces the assignment's upload and submission "
@@ -1911,7 +2018,8 @@ def register_tools(server):
         call list_section_files to see the files inside one section.
 
         Arguments:
-            course_id: integer id of the course, as returned by list_courses.
+            course_id: numeric id of the course, as returned by list_courses.
+                       Pass the id (e.g. 1002) — never a URL.
 
         Returns a JSON object, e.g.:
             {
@@ -1926,6 +2034,7 @@ def register_tools(server):
         files/activities it contains). Pass a section 'id' to list_section_files
         to see its files."""
         try:
+            course_id = _positive_integer(course_id, "course_id")
             sections = [
                 {"id": s["id"], "title": s["title"], "file_count": s["file_count"]}
                 for s in _ws_sections(course_id)
@@ -1941,8 +2050,9 @@ def register_tools(server):
         """List the files inside one section (folder) of a Moodle course.
 
         Arguments:
-            course_id:  integer id of the course, as returned by list_courses.
-            section_id: integer id of the section, as returned by
+            course_id:  numeric id of the course, as returned by list_courses
+                        (pass the id, never a URL).
+            section_id: numeric id of the section, as returned by
                         list_course_sections.
 
         Returns a JSON object, e.g.:
@@ -1957,11 +2067,14 @@ def register_tools(server):
               ]
             }
 
-        Regular files have a 'url' that can be passed directly to download_file.
-        Modules with modtype='folder' (marked "is_folder": true) are themselves
-        sub-folders: pass their 'course_module_id' to list_folder_files to see the
-        files inside them."""
+        Regular files: pass their 'course_module_id' (numeric id) to
+        download_file / read_file_text — preferred over the 'url', which also
+        works. Modules with modtype='folder' (marked "is_folder": true) are
+        themselves sub-folders: pass their 'course_module_id' to list_folder_files
+        to see the files inside them."""
         try:
+            course_id = _positive_integer(course_id, "course_id")
+            section_id = _positive_integer(section_id, "section_id")
             for section in _ws_sections(course_id):
                 if section["id"] == str(section_id):
                     files = [_ws_module_entry(m) for m in section["modules"]]
@@ -1975,13 +2088,18 @@ def register_tools(server):
 
     @server.tool()
     @_logged_tool("download_file")
-    def download_file(url: str, save_dir: str = "", filename: str = "") -> str:
+    def download_file(url: str = "", save_dir: str = "", filename: str = "",
+                      module_id: int | None = None) -> str:
         """Download a file from Moodle and save it to disk.
 
         Arguments:
-            url:      the file URL taken from list_section_files — either a module
-                     link like /mod/resource/view.php?id=46719 or a direct
-                     pluginfile.php URL (both work, resolved automatically).
+            module_id: PREFERRED — the numeric course_module_id of the activity,
+                     exactly as returned by list_section_files / list_course_contents
+                     (field 'course_module_id'). Pass the id, not a URL.
+            url:      alternative for files listed by list_folder_files: their
+                     pluginfile.php 'url' (a module link like
+                     /mod/resource/view.php?id=46719 also works). Only use urls
+                     that a listing tool returned — never construct your own.
             save_dir: OPTIONAL directory where the file is saved. Created if it
                      does not exist. Defaults to the server's current working
                      directory when omitted.
@@ -1995,10 +2113,10 @@ def register_tools(server):
         ('saved_to' is an absolute path.)
 
         On failure returns {"error": "..."} — e.g. 'invalidtoken' if the wstoken
-        was revoked, or a message if the URL could not be resolved."""
+        was revoked, or a message if the id/URL could not be resolved."""
         try:
             content, resolved_name, content_type = _ws_download_bytes(
-                url, max_bytes=500_000_000)
+                url, module_id=module_id, max_bytes=500_000_000)
             name = filename or resolved_name or "download.bin"
             name = re.sub(r"[^A-Za-z0-9._-]", "_", name)
             directory = save_dir if save_dir else "."
@@ -2023,8 +2141,9 @@ def register_tools(server):
         modtype='folder' / "is_folder": true — pass its 'course_module_id'.
 
         Arguments:
-            module_id: integer id of the folder activity, as returned by
-                       list_section_files (field 'course_module_id').
+            module_id: numeric id of the folder activity, as returned by
+                       list_section_files (field 'course_module_id') — pass the
+                       id, never a URL.
 
         Returns a JSON object, e.g.:
             {"module_id": 144316,
@@ -2034,8 +2153,10 @@ def register_tools(server):
                 "is_file": true}
              ]}
 
-        Each file's 'url' can be passed directly to download_file."""
+        Each file's 'url' can be passed to download_file(url=...) /
+        read_file_text(url=...) — these are the only tools that take a url."""
         try:
+            module_id = _positive_integer(module_id, "module_id")
             files = _ws_folder_files(module_id)
             return json.dumps({"module_id": module_id, "files": files},
                               ensure_ascii=False, indent=2)
@@ -2050,8 +2171,13 @@ def register_tools(server):
         Unlike list_section_files, this includes Moodle labels such as exam topic
         announcements, their formatted text, assignment activities, links,
         resources, and folders.
+
+        Arguments:
+            course_id: numeric id of the course, as returned by list_courses
+                       (pass the id, never a URL).
         """
         try:
+            course_id = _positive_integer(course_id, "course_id")
             sections = [
                 {"id": s["id"], "title": s["title"],
                  "summary": _html_text(s.get("summary_html") or ""),
@@ -2066,18 +2192,28 @@ def register_tools(server):
 
     @server.tool()
     @_logged_tool("read_file_text")
-    def read_file_text(url: str, max_chars: int = 30000) -> str:
+    def read_file_text(url: str = "", max_chars: int = 30000,
+                       module_id: int | None = None) -> str:
         """Download a Moodle file in memory and extract its readable text.
 
-        Supports text, CSV, JSON, HTML, DOCX, PPTX, XLSX and ODT. PDF extraction
-        needs pypdf; image OCR needs Pillow, pytesseract and the Tesseract engine.
+        Arguments:
+            module_id: PREFERRED — numeric course_module_id from list_section_files /
+                     list_course_contents (pass the id, not a URL).
+            url:      alternative file url from list_folder_files (must belong to
+                     the configured Moodle site).
+            max_chars: maximum number of characters returned (1-100000).
+
+        Supports text, CSV, JSON, HTML, DOCX, PPTX, XLSX and ODT. PDFs are read
+        with pypdf; scanned PDFs without a text layer are OCR'd automatically
+        (needs pymupdf or pdf2image, Pillow, pytesseract and the Tesseract
+        engine). Images are OCR'd with Pillow, pytesseract and Tesseract.
         Files larger than 25 MB are refused.
-        The URL must belong to the configured Moodle site.
         """
         try:
             if max_chars < 1 or max_chars > 100000:
                 raise ValueError("max_chars must be between 1 and 100000.")
-            content, filename, _content_type = _ws_download_bytes(url)
+            content, filename, _content_type = _ws_download_bytes(
+                url, module_id=module_id)
             text = extract_file_text(content, filename)
             return json.dumps({
                 "filename": filename,
@@ -2093,12 +2229,12 @@ def register_tools(server):
     def get_assignment_details(module_id: int) -> str:
         """Read a Moodle assignment's instructions, visible status, files and rubric.
 
-        The module_id is the course-module id from list_course_contents. Results
+        The module_id is the numeric course-module id from list_course_contents /
+        list_section_files ('course_module_id') — pass the id, never a URL. Results
         depend on the permissions and student-visible content of the wstoken account.
         """
         try:
-            if module_id <= 0:
-                raise ValueError("module_id must be a positive integer.")
+            module_id = _positive_integer(module_id, "module_id")
             return json.dumps(
                 _ws_assignment_details(module_id), ensure_ascii=False, indent=2)
         except Exception as e:  # noqa: BLE001
@@ -2115,10 +2251,11 @@ def register_tools(server):
 
         Uses the web-service token (REST upload into the assignment's draft area).
         Existing submitted files are preserved unless replace_existing is true.
+        module_id is the numeric course-module id ('course_module_id') from the
+        listing tools — pass the id, never a URL.
         """
         try:
-            if module_id <= 0:
-                raise ValueError("module_id must be a positive integer.")
+            module_id = _positive_integer(module_id, "module_id")
             local_path = os.path.abspath(os.path.expanduser(file_path))
             if not os.path.isfile(local_path):
                 raise ValueError("file_path must point to an existing regular file.")

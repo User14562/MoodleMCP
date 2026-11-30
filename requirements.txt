@@ -24,6 +24,10 @@ typing_extensions==4.16.0
 # Optional: PDF text extraction (used when downloading .pdf files).
 pypdf==7.2.0
 
+# Optional: rasterizes scanned PDFs (no text layer) for the OCR fallback in
+# read_file_text; pdf2image + poppler is the alternative rasterizer.
+pymupdf==2.2
+
 # Optional: image OCR (used when downloading .png/.jpg/.jpeg/.tif/.tiff/.bmp files).
 # Requires the Tesseract OCR engine installed on the system.
 Pillow==13.0.0
