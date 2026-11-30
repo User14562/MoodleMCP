@@ -679,10 +679,13 @@ class RepeatSpec(TypedDict):
 # The Moodle-App QR login link has the form
 #     moodlemobile://https://moodle-hnbk.de?qrlogin=<KEY>&userid=<ID>
 # The qrlogin key is a time-limited, IP-bound one-time key (not a session
-# cookie). admin/tool/mobile/launch.php exchanges it for a durable
-# web-service token (wstoken) and redirects to moodlemobile://...?token=...
-# The wstoken then authenticates all REST web-service calls and stays valid
-# until it is explicitly revoked (or the Moodle password changes).
+# cookie). It is redeemed for a durable web-service token (wstoken) through
+# the unauthenticated AJAX web-service function
+# tool_mobile_get_tokens_for_qr_login (POST /lib/ajax/service.php with a
+# MoodleMobile user agent — Moodle >= 3.9; on older versions the legacy
+# /admin/tool/mobile/launch.php redirect is used instead, it was removed in
+# Moodle 5.0). The wstoken then authenticates all REST web-service calls and
+# stays valid until it is explicitly revoked (or the Moodle password changes).
 # ---------------------------------------------------------------------------
 
 _TOKEN_STORE_NAME = ".moodle_mcp_wstoken.json"
@@ -755,18 +758,151 @@ def parse_qr_login(value: str) -> dict:
     return {"qrlogin": qrlogin, "userid": userid_match.group(1) if userid_match else ""}
 
 
-def exchange_qr_login(qrlogin: str, userid: str = "", base_url: str | None = None) -> str:
-    """Exchange a one-time qrlogin key for a durable wstoken via launch.php.
+# The redemption endpoint rejects plain browsers (core_useragent::is_moodle_app),
+# so the AJAX call must carry a MoodleMobile user agent, like the official app.
+_MOODLE_APP_UA = (
+    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/120.0.0.0 Mobile Safari/537.36 MoodleMobile 4.5.1"
+)
 
-    The redirect target uses the moodlemobile:// app schema, so redirects are
-    not followed; the token is parsed from the Location header instead, exactly
-    like the Moodle mobile app does. The key expires after a few minutes and
-    is bound to the IP that generated the QR code, so it must be redeemed from
-    the same machine/IP.
+# Friendly explanations for the error codes of tool_mobile_get_tokens_for_qr_login.
+_QR_AJAX_HINTS = {
+    "invalidkey": (
+        "The qrlogin key was rejected (invalidkey): unknown, already used or "
+        "expired, or the userid does not match. QR-login keys are single-use and "
+        "expire after a few minutes (profile-page keys: 10 minutes), and are bound "
+        "to the public IP that generated the QR code — never retry the same link; "
+        "fetch a fresh QR from the profile page and redeem it immediately from this PC."
+    ),
+    "expiredkey": (
+        "The qrlogin key has expired (expiredkey). Profile-page QR keys are valid "
+        "for 10 minutes — fetch a fresh QR and redeem it right away."
+    ),
+    "ipmismatch": (
+        "The qrlogin key is bound to the public IP that generated the QR code "
+        "(ipmismatch). Redeem it from the same PC/network that loaded the profile "
+        "page (e.g. the same home WLAN)."
+    ),
+    "apprequired": (
+        "Moodle only accepts QR-login redemption from the Moodle app (apprequired); "
+        "this client sends a MoodleMobile user agent, so this should not happen."
+    ),
+    "qrcodedisabled": "QR-code login is disabled on this Moodle site (qrcodedisabled).",
+    "autologinnotallowedtoadmins": "QR login is not allowed for site administrators.",
+    "enablewsdescription": "Web services or the mobile web service are disabled on this site.",
+    "httpsrequired": "QR login requires HTTPS.",
+}
+
+
+def _exchange_qr_login_ajax(qrlogin: str, userid: str, base: str) -> str | None:
+    """Redeem the qrlogin key via the mobile AJAX web-service function.
+
+    Moodle >= 3.9 registers tool_mobile_get_tokens_for_qr_login as an AJAX web
+    service with loginrequired=false, so it can be called without a session,
+    sesskey or wstoken — this is how the official app redeems a scanned QR
+    code. The request body is a JSON batch:
+        [{"index": 0, "methodname": "tool_mobile_get_tokens_for_qr_login",
+          "args": {"qrloginkey": KEY, "userid": ID}}]
+    and the response is [{"error": false, "data": {"token": ...}}] (or an
+    {"error": true, "exception": {"errorcode": ...}} entry).
+
+    Returns the wstoken, or None when the endpoint/function does not exist
+    (older Moodle), in which case the caller falls back to launch.php.
     """
     import requests
 
+    if not userid:
+        raise MoodleError(
+            "qr_login", "invalid_response",
+            "The QR login link contains no userid; it cannot be redeemed via the "
+            "mobile web-service call.",
+        )
+    body = json.dumps([{
+        "index": 0,
+        "methodname": "tool_mobile_get_tokens_for_qr_login",
+        "args": {"qrloginkey": qrlogin, "userid": int(userid)},
+    }])
+    try:
+        response = requests.post(
+            f"{base}/lib/ajax/service.php",
+            data=body.encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": _MOODLE_APP_UA,
+            },
+            timeout=30,
+        )
+    except requests.exceptions.RequestException as exc:
+        raise MoodleError(
+            "qr_login", "connection_error", f"Could not reach Moodle: {exc}"
+        ) from exc
+    if response.status_code == 404:
+        return None
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    if isinstance(payload, dict):
+        entries = list(payload.values())
+    elif isinstance(payload, list):
+        entries = payload
+    else:
+        return None
+    entry = entries[0] if entries and isinstance(entries[0], dict) else {}
+    if entry.get("error"):
+        exc = entry.get("exception") or {}
+        code = str(exc.get("errorcode") or "unknown")
+        # Never log the key itself.
+        message = str(exc.get("message") or "").replace(qrlogin, "…")
+        if code == "servicenotavailable":
+            # The AJAX function is not registered on this Moodle version.
+            return None
+        hint = _QR_AJAX_HINTS.get(
+            code, f"Moodle rejected the qrlogin key ({code}).")
+        _LOGGER.info(
+            "QR-login redemption rejected: %s, HTTP %s, server said: %s",
+            code, response.status_code, message[:160] or "(no detail)",
+        )
+        raise MoodleError(
+            "qr_login", code,
+            f"{hint} Server said: " + (message or "(no detail)"),
+        )
+    data = entry.get("data")
+    token = data.get("token") if isinstance(data, dict) else ""
+    if token:
+        return str(token)
+    raise MoodleError(
+        "qr_login", "invalid_response",
+        "Moodle's QR-login response did not contain a token.",
+    )
+
+
+def exchange_qr_login(qrlogin: str, userid: str = "", base_url: str | None = None) -> str:
+    """Exchange a one-time qrlogin key for a durable wstoken.
+
+    Primary path (Moodle >= 3.9, incl. 5.x): the unauthenticated AJAX call
+    _exchange_qr_login_ajax(). The key expires after a few minutes and is
+    bound to the IP that generated the QR code, so it must be redeemed from
+    the same machine/IP. On older Moodles without that web-service function,
+    fall back to the legacy launch.php redirect below.
+    """
     base = (base_url or State.base_url).rstrip("/")
+    token = _exchange_qr_login_ajax(qrlogin, userid, base)
+    if token is not None:
+        return token
+    return _exchange_qr_login_launch_php(qrlogin, userid, base)
+
+
+def _exchange_qr_login_launch_php(qrlogin: str, userid: str, base: str) -> str:
+    """Legacy redemption (Moodle < 3.9) via admin/tool/mobile/launch.php.
+
+    The redirect target uses the moodlemobile:// app schema, so redirects are
+    not followed; the token is parsed from the Location header instead, exactly
+    like the Moodle mobile app does. launch.php was removed in Moodle 5.0.
+    """
+    import requests
+
     params = {"qrlogin": qrlogin, "service": "moodle_mobile_app"}
     if userid:
         params["userid"] = userid
@@ -1057,8 +1193,8 @@ def redeem_profile_qr_login() -> str:
     """Full QR flow from the profile page to a wstoken.
 
     The profile-page qrlogin key is created during the profile-page request from
-    this PC's IP, so redeeming it from the same PC via launch.php always satisfies
-    Moodle's IP binding. Returns the wstoken.
+    this PC's IP, so redeeming it from the same PC always satisfies Moodle's IP
+    binding. Returns the wstoken.
     """
     link = qr_login_link_from_profile()
     parsed = parse_qr_login(link)
@@ -3323,7 +3459,7 @@ class App:
             root,
             text="With the session cookie, the QR code embedded in /user/profile.php "
                  "(#qrcode data-URI image) is fetched, decoded and redeemed via "
-                 "launch.php — the key was created from this PC's IP, so it matches. "
+                 "tool_mobile_get_tokens_for_qr_login — the key was created from this PC's IP, so it matches. "
                  "QR keys are single-use and expire after a few minutes; the wstoken "
                  "itself stays valid until revoked and is stored in a local config file. "
                  "Verify checks the token via core_webservice_get_site_info and shows "

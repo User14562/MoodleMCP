@@ -38,8 +38,10 @@ no manual copying. The wstoken is obtained only via the QR code:
   `<div id="qrcode">` with a `data:image/png;base64,…` image — one GET, no sesskey needed),
   decodes it (needs `zxing-cpp` + `numpy`; `opencv-python-headless` works as a fallback), and
   redeems the contained `qrlogin` key
-  once via `admin/tool/mobile/launch.php`. The key was created from this PC's IP, so the IP check
-  always matches.
+  once via the `tool_mobile_get_tokens_for_qr_login` AJAX web-service call
+  (`POST /lib/ajax/service.php`, MoodleMobile user agent; on old Moodle versions via the legacy
+  `admin/tool/mobile/launch.php` redirect). The key was created from this PC's IP, so the IP
+  check always matches.
 - The section shows the token status: **Verify** re-checks it via `core_webservice_get_site_info`
   and displays user, userid, site name and the number of available web-service functions;
   **Remove** deletes the stored token.

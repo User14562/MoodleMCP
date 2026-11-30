@@ -37,12 +37,21 @@ the token stays valid.
 - The QR link has the form `moodlemobile://https://moodle-hnbk.de?qrlogin=<KEY>&userid=<ID>`.
   The `qrlogin` key is a single-use, time-limited (~a few minutes TTL), IP-bound one-time key
   (`core_userkey`, component `tool_mobile/qrlogin`) — not a session cookie.
-- `exchange_qr_login()` sends the key to `admin/tool/mobile/launch.php?qrlogin=…&userid=…&service=moodle_mobile_app`
-  with `allow_redirects=False` and parses the `token=` parameter from the `moodlemobile://…?token=…`
-  `Location` header — exactly like the Moodle mobile app. Because the key is IP-bound, it must be
-  redeemed from the same public IP that generated the QR code (e.g. the same home WLAN/NAT; a phone
-  on mobile data will not match — see MDL-71907). Keys are PARAM_ALPHANUMEXT, so `-` and `_` are
-  valid key characters and must not be truncated when parsing the link.
+- `exchange_qr_login()` redeems the key via the unauthenticated AJAX web-service function
+  `tool_mobile_get_tokens_for_qr_login` (Moodle >= 3.9, incl. 5.x): a JSON batch POST to
+  `/lib/ajax/service.php` — `[{"index":0,"methodname":"tool_mobile_get_tokens_for_qr_login",
+  "args":{"qrloginkey":KEY,"userid":ID}}]` — with a `MoodleMobile` user agent (the server rejects
+  plain browsers with `apprequired`) and no session/sesskey/wstoken (`loginrequired=false`).
+  The response `[{"error":false,"data":{"token":…,"privatetoken":…}}]` carries the wstoken;
+  errors come back as `{"error":true,"exception":{"errorcode":…}}` (`invalidkey`, `expiredkey`,
+  `ipmismatch`, `qrcodedisabled`, …). On Moodle versions without that AJAX function (HTTP 404 /
+  `servicenotavailable`) the code falls back to the legacy
+  `admin/tool/mobile/launch.php?qrlogin=…&userid=…&service=moodle_mobile_app` redirect
+  (`allow_redirects=False`, parse `token=` from the `moodlemobile://…` `Location` header;
+  launch.php was removed in Moodle 5.0). Because the key is IP-bound, it must be redeemed from
+  the same public IP that generated the QR code (e.g. the same home WLAN/NAT; a phone on mobile
+  data will not match — see MDL-71907). Keys are PARAM_ALPHANUMEXT, so `-` and `_` are valid key
+  characters and must not be truncated when parsing the link.
 - The wstoken is obtained **only via the QR code**, fully automatically — there is no QR text
   field anymore. The GUI's wstoken section has three actions:
   - **Fetch QR from profile & redeem** (also runs automatically once after a successful cookie
@@ -60,8 +69,8 @@ the token stays valid.
     `detectAndDecodeMulti`) plus optional `pyzbar` serve as fallbacks; on failure the raw image is
     saved to the temp dir, mode `0600`, for manual inspection, and
     `redeem_profile_qr_login()` redeems the decoded `moodlemobile://…?qrlogin=…&userid=…` link via
-    `launch.php`. Because that key was created by this PC's own profile request, redeeming from the
-    same PC always satisfies the IP binding. The decoded link's host is checked against the
+    `exchange_qr_login()` (AJAX function first, launch.php fallback). Because that key was created
+    by this PC's own profile request, redeeming from the same PC always satisfies the IP binding. The decoded link's host is checked against the
     configured Moodle origin. The profile QR expires after ~10 minutes; redeem promptly.
   - **Verify** re-checks the stored token via `core_webservice_get_site_info` and shows user,
     userid, site name and the number of available web-service functions (`_apply_ws_site_info()`).
