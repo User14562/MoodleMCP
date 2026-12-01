@@ -1288,8 +1288,7 @@ def _ws_resolve_file_url(url: str = "", module_id: int | None = None) -> str:
         if module is None:
             raise ValueError(
                 f"No course module with id {module_id} was found in your courses — "
-                "pass the numeric 'course_module_id' from list_section_files / "
-                "list_course_contents, not a URL.")
+                "pass the numeric 'course_module_id' from list_section_files, not a URL.")
         for item in module.get("contents") or []:
             if isinstance(item, dict) and item.get("fileurl"):
                 return _same_origin_url(str(item["fileurl"]))
@@ -2984,10 +2983,9 @@ class MCPServerThread(threading.Thread):
                 instructions=(
                     "Typical workflow:\n"
                     "1. Call list_courses (no arguments) to get the course ids.\n"
-                    "2. Call list_course_contents(course_id=...) to see all sections, "
-                    "activity types, and visible descriptions/text, including Moodle "
-                    "labels such as exam-topic announcements. For file-only browsing, "
-                    "use list_course_sections and list_section_files. Modules with "
+                    "2. Call list_course_sections(course_id=...) to see the sections of a course, "
+                    "then list_section_files(course_id=..., section_id=...) to see the "
+                    "files/activities inside one section. Modules with "
                     "type='folder' are sub-folders: call list_folder_files(module_id=...) "
                     "on them to list the files they contain.\n"
                     "3. Call download_file(module_id=..., save_dir=...) with the numeric "
@@ -3155,7 +3153,7 @@ def register_tools(server):
 
         Arguments:
             module_id: PREFERRED — the numeric course_module_id of the activity,
-                     exactly as returned by list_section_files / list_course_contents
+                     exactly as returned by list_section_files
                      (field 'course_module_id'). Pass the id, not a URL.
             url:      alternative for files listed by list_folder_files: their
                      pluginfile.php 'url' (a module link like
@@ -3225,41 +3223,14 @@ def register_tools(server):
             return json.dumps({"error": str(e)}, ensure_ascii=False)
 
     @server.tool()
-    @_logged_tool("list_course_contents")
-    def list_course_contents(course_id: int) -> str:
-        """List every section and activity in a course, including inline text.
-
-        Unlike list_section_files, this includes Moodle labels such as exam topic
-        announcements, their formatted text, assignment activities, links,
-        resources, and folders.
-
-        Arguments:
-            course_id: numeric id of the course, as returned by list_courses
-                       (pass the id, never a URL).
-        """
-        try:
-            course_id = _positive_integer(course_id, "course_id")
-            sections = [
-                {"id": s["id"], "title": s["title"],
-                 "summary": _html_text(s.get("summary_html") or ""),
-                 "summary_html": s.get("summary_html") or "",
-                 "activities": [_ws_module_entry(m) for m in s["modules"]]}
-                for s in _ws_sections(course_id)
-            ]
-            return json.dumps({"course_id": course_id, "sections": sections},
-                              ensure_ascii=False, indent=2)
-        except Exception as e:  # noqa: BLE001
-            return json.dumps({"error": str(e)}, ensure_ascii=False)
-
-    @server.tool()
     @_logged_tool("read_file_text")
     def read_file_text(url: str = "", max_chars: int = 30000,
                        module_id: int | None = None) -> str:
         """Download a Moodle file in memory and extract its readable text.
 
         Arguments:
-            module_id: PREFERRED — numeric course_module_id from list_section_files /
-                     list_course_contents (pass the id, not a URL).
+            module_id: PREFERRED — numeric course_module_id from list_section_files
+                     (pass the id, not a URL).
             url:      alternative file url from list_folder_files (must belong to
                      the configured Moodle site).
             max_chars: maximum number of characters returned (1-100000).
@@ -3290,8 +3261,8 @@ def register_tools(server):
     def get_assignment_details(module_id: int) -> str:
         """Read a Moodle assignment's instructions, visible status, files and rubric.
 
-        The module_id is the numeric course-module id from list_course_contents /
-        list_section_files ('course_module_id') — pass the id, never a URL. Results
+        The module_id is the numeric course-module id from list_section_files
+        ('course_module_id') — pass the id, never a URL. Results
         depend on the permissions and student-visible content of the wstoken account.
         """
         try:
