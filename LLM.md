@@ -88,7 +88,8 @@ Web-service functions used: `core_webservice_get_site_info`, `core_enrol_get_use
 `core_calendar_delete_calendar_events`, `mod_assign_get_assignments`,
 `mod_assign_get_submission_status`, `mod_assign_save_submission`, `core_files_get_files`,
 `core_user_get_private_files_info`, `core_user_add_user_private_files`,
-`core_user_get_user_preferences`, `core_files_delete_draft_files`.
+`core_user_get_user_preferences`, `core_files_delete_draft_files`,
+`core_calendar_get_calendar_export_token`.
 
 File downloads append/replace `?token=<wstoken>` on the `fileurl`s delivered by
 `core_course_get_contents` (or on `/pluginfile.php/…` URLs directly); module links
@@ -201,7 +202,9 @@ All of these tools are wstoken/REST-only like the rest.
     same user context; the probe draft file is deleted again via
     `core_files_delete_draft_files`).
   - `list_my_files` reads directories with `core_files_get_files` (optionally recursive,
-    bounded); file `url`s get the wstoken appended like other file URLs.
+    bounded). Current Moodle wraps the listing in `{"files": [...]}`; older versions
+    returned a bare array — both shapes are accepted. File `url`s get the wstoken
+    appended like other file URLs.
   - `upload_my_file` uploads to the draft area via `/webservice/upload.php?token=…` and
     moves the file into the private area with `core_user_add_user_private_files`
     (Moodle enforces the user quota there; direct uploads into the private area are no
@@ -223,10 +226,19 @@ All of these tools are wstoken/REST-only like the rest.
     course events when `courseid` is given).
   - `export_calendar_ics(...)` renders the events from `core_calendar_get_calendar_events`
     as a folded/escaped VCALENDAR (optionally saved to disk).
-  - `get_calendar_export_url(...)` builds Moodle's native subscription URL
-    (`/calendar/export_execute.php?…&authtoken=…&userid=…`) when the calendar authtoken is
-    exposed via `core_user_get_user_preferences`, verifies it with a credential-free GET,
-    and otherwise returns `export_url: null` with a note pointing to `export_calendar_ics`.
+  - `get_calendar_export_url(...)` builds Moodle's native subscription URL exactly like
+    the export page does (`/calendar/export_execute.php?userid=…&authtoken=…&preset_what=…
+    &preset_time=…`). The authtoken comes from `core_calendar_get_calendar_export_token`
+    (the permanent calendar access token; user preferences are only a fallback for older
+    Moodle versions), and the URL is verified with a credential-free GET. `preset_time`
+    supports `thisweek`/`thismonth`/`monthnext`/`recentupcoming`/`custom` (`custom` adds
+    `timeperiodstart`/`timeperiodend`; passing `start`/`end` implies `custom`). When the
+    site does not expose the token at all, the MCP server hosts the export itself: an
+    ASGI wrapper serves the current calendar at `GET /calendar.ics` (regenerated on
+    request, at most once per minute; stale copy served if Moodle is unreachable) and the
+    tool returns that URL — using the LAN IP when the server is bound to 0.0.0.0 (network
+    access enabled), else 127.0.0.1. `export_calendar_ics` also refreshes this served
+    copy. Anyone who can reach the URL can read the calendar events.
 
 ## How browser sign-in works
 

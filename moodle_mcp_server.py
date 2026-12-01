@@ -54,6 +54,8 @@ class State:
     wstoken = ""           # durable web-service token obtained via QR login; used by all tools
     userid = 0             # Moodle user id from core_webservice_get_site_info
     user_context_id = 0    # context id of the user context (holds the "My files" private area)
+    server_host = ""       # bind host of the running MCP server ("127.0.0.1" or "0.0.0.0")
+    server_port = 0        # port of the running MCP server
     token_user = ""        # display name resolved through the wstoken
     token_site = ""        # site name from core_webservice_get_site_info
     token_functions = None  # number of web-service functions the token may call
@@ -484,6 +486,11 @@ _MY_FILES_MAX_LIST_DEPTH = 12
 _ICAL_MAX_IMPORT_BYTES = 5_000_000
 _ICAL_MAX_EVENTS = 2000
 _ICAL_IMPORT_BATCH = 50
+
+# Last calendar export served by this MCP server at GET /calendar.ics
+_CALENDAR_ICS_CACHE = {"ics": "", "generated_at": 0.0, "events": 0,
+                       "start_ts": None, "end_ts": None}
+_CALENDAR_ICS_MIN_AGE = 60.0  # seconds between regenerations when polled
 
 
 class MoodleError(Exception):
@@ -1758,12 +1765,20 @@ def _ws_private_file_entries(dir_path: str) -> list[dict]:
         filepath=dir_path,
         filename="",
     )
-    if not isinstance(result, list):
+    # Current Moodle wraps the listing in {"files": [...]}; older versions
+    # returned a bare array — accept both.
+    if isinstance(result, dict) and isinstance(result.get("files"), list):
+        items = result["files"]
+    elif isinstance(result, list):
+        items = result
+    else:
+        shape = (f"keys={sorted(str(k) for k in result.keys())}"
+                 if isinstance(result, dict) else f"type={type(result).__name__}")
         raise MoodleError(
             "core_files_get_files", "invalid_response",
-            "Moodle returned an unexpected file list.")
+            f"Moodle returned an unexpected file list ({shape}).")
     entries = []
-    for item in result:
+    for item in items:
         if not isinstance(item, dict):
             continue
         name = str(item.get("filename") or "")
@@ -1803,6 +1818,34 @@ def _ws_private_files_listing(path: str, recursive: bool) -> dict:
     return {"entries": entries, "truncated": truncated}
 
 
+def _ws_prefs_mapping() -> dict[str, object]:
+    """User preferences as a name→value mapping (best effort — the exact call
+    shape of core_user_get_user_preferences differs between Moodle versions)."""
+    mapping: dict[str, object] = {}
+    for kwargs in ({"userid": State.userid or 0}, {}):
+        try:
+            prefs = moodle_ws("core_user_get_user_preferences", **kwargs)
+        except MoodleError:
+            continue
+        candidates: list = []
+        if isinstance(prefs, dict):
+            inner = prefs.get("preferences")
+            if isinstance(inner, list):
+                candidates = inner
+            elif not isinstance(inner, (list, dict)):
+                candidates = list(prefs.items())
+        elif isinstance(prefs, list):
+            candidates = prefs
+        for item in candidates:
+            if isinstance(item, dict) and item.get("name") is not None:
+                mapping[str(item["name"])] = item.get("value")
+            elif isinstance(item, (tuple, list)) and len(item) == 2:
+                mapping[str(item[0])] = item[1]
+        if mapping:
+            break
+    return mapping
+
+
 def _ws_my_files_storage() -> dict:
     """File/folder counts and used bytes (plus quota when exposed) of My files."""
     if not State.userid:
@@ -1823,25 +1866,7 @@ def _ws_my_files_storage() -> dict:
     for key in ("filesizewithoutreferences", "areamaxbytes"):
         if isinstance(info.get(key), (int, float)):
             result[key] = info[key]
-    quota = None
-    try:
-        prefs = moodle_ws("core_user_get_user_preferences", userid=State.userid)
-        mapping: dict[str, object] = {}
-        candidates = []
-        if isinstance(prefs, dict):
-            inner = prefs.get("preferences")
-            candidates = inner if isinstance(inner, list) else (
-                list(prefs.items()) if not isinstance(inner, (list, dict)) else [])
-        elif isinstance(prefs, list):
-            candidates = prefs
-        for item in candidates:
-            if isinstance(item, dict) and item.get("name"):
-                mapping[str(item["name"])] = item.get("value")
-            elif isinstance(item, (tuple, list)) and len(item) == 2:
-                mapping[str(item[0])] = item[1]
-        quota = mapping.get("userquota")
-    except MoodleError:
-        quota = None
+    quota = _ws_prefs_mapping().get("userquota")
     if quota is not None:
         try:
             quota_bytes = int(str(quota))
@@ -2205,50 +2230,67 @@ def _ws_import_calendar_events(parsed: list[dict], course_id: int | None) -> dic
 
 
 def _ws_calendar_authtoken() -> str | None:
-    """Best-effort lookup of the calendar export authtoken in the user
-    preferences (not every Moodle version exposes it via web services)."""
+    """The calendar export authtoken of the current user.
+
+    Preferred source: core_calendar_get_calendar_export_token (the permanent
+    calendar access token, same value the export page embeds in the URL).
+    Fallbacks for older Moodle versions: the user preferences."""
     try:
-        prefs = moodle_ws("core_user_get_user_preferences", userid=State.userid or 0)
+        result = moodle_ws("core_calendar_get_calendar_export_token")
+        if isinstance(result, dict):
+            token = result.get("token")
+            if isinstance(token, str) and token.strip():
+                return token.strip()
     except MoodleError:
-        return None
-    mapping: dict[str, object] = {}
-    candidates: list = []
-    if isinstance(prefs, dict):
-        inner = prefs.get("preferences")
-        if isinstance(inner, list):
-            candidates = inner
-        elif not isinstance(inner, (list, dict)):
-            candidates = list(prefs.items())
-    elif isinstance(prefs, list):
-        candidates = prefs
-    for item in candidates:
-        if isinstance(item, dict) and item.get("name"):
-            mapping[str(item["name"])] = item.get("value")
-        elif isinstance(item, (tuple, list)) and len(item) == 2:
-            mapping[str(item[0])] = item[1]
-    for key, value in mapping.items():
+        pass
+    for key, value in _ws_prefs_mapping().items():
         if "authtoken" in key.lower() and isinstance(value, str) and value.strip():
             return value.strip()
+    # Some versions only allow reading a single preference by name.
+    for name in ("calendar_authtoken", "core_calendar_authtoken",
+                 "calendar_export_authtoken", "core_calendar_export_authtoken"):
+        try:
+            result = moodle_ws("core_user_get_user_preference",
+                               name=name, userid=State.userid or 0)
+        except MoodleError:
+            continue
+        if isinstance(result, dict):
+            value = result.get("value")
+            if isinstance(value, str) and value.strip():
+                return value.strip()
     return None
 
 
-def _ws_calendar_export_url(preset_what: str, preset_time: str) -> dict:
-    """Moodle's native iCal export (subscription) URL for the current user."""
+def _ws_calendar_export_url(preset_what: str, preset_time: str,
+                            start_ts: int | None = None,
+                            end_ts: int | None = None) -> dict:
+    """Moodle's native iCal export (subscription) URL for the current user —
+    the same URL the Moodle export page shows (userid + authtoken +
+    preset_what + preset_time)."""
     if not State.userid:
         ws_site_info()
     authtoken = _ws_calendar_authtoken()
     if not authtoken:
         return {
             "export_url": None,
-            "note": "This Moodle does not expose the calendar export authtoken via "
+            "note": "This Moodle does not expose the calendar export token via "
                     "web services, so the native subscription URL cannot be built. "
                     "Use export_calendar_ics to download the calendar as an .ics file "
                     "instead (or copy the URL in the Moodle UI: Calendar → Export "
                     "calendar → Get URL).",
         }
-    url = (f"{State.base_url}/calendar/export_execute.php?icalendar=1"
-           f"&preset_what={preset_what}&preset_time={preset_time}"
-           f"&authtoken={authtoken}&userid={State.userid}")
+    params: dict[str, object] = {
+        "userid": State.userid,
+        "authtoken": authtoken,
+        "preset_what": preset_what,
+        "preset_time": preset_time,
+    }
+    if preset_time == "custom":
+        if start_ts is not None:
+            params["timeperiodstart"] = start_ts
+        if end_ts is not None:
+            params["timeperiodend"] = end_ts
+    url = f"{State.base_url}/calendar/export_execute.php?{urlencode(params)}"
     import requests
     verified = False
     try:
@@ -2267,6 +2309,99 @@ def _ws_calendar_export_url(preset_what: str, preset_time: str) -> dict:
         "note": "Anyone with this URL can read your Moodle calendar events — "
                 "share it only with trusted calendar apps.",
     }
+
+
+def _calendar_ics_for_serving(min_age: float = _CALENDAR_ICS_MIN_AGE,
+                              start_ts: int | None = None,
+                              end_ts: int | None = None) -> tuple[str | None, str | None]:
+    """The current calendar export as .ics text (cached briefly when polled).
+
+    An explicit start_ts/end_ts range always regenerates. Returns (ics, None)
+    on success or (None, error) — a stale cached copy is served when
+    regeneration fails."""
+    now = time.time()
+    cached = _CALENDAR_ICS_CACHE["ics"]
+    if (start_ts is None and end_ts is None and cached
+            and now - _CALENDAR_ICS_CACHE["generated_at"] < min_age):
+        return cached, None
+    if start_ts is None or end_ts is None:
+        today_ts = int(_local_midnight_today().timestamp())
+        start_ts = today_ts - 90 * 86400
+        end_ts = today_ts + 365 * 86400
+    try:
+        events = _ws_calendar_events(start_ts, end_ts, None, None)
+        events.sort(key=lambda event: int(event.get("timestart", 0)))
+        ics = _build_ical(events)
+    except Exception as exc:  # noqa: BLE001
+        if cached and start_ts is None and end_ts is None:
+            return cached, None
+        return None, str(exc)
+    _CALENDAR_ICS_CACHE.update(ics=ics, generated_at=now, events=len(events),
+                               start_ts=start_ts, end_ts=end_ts)
+    return ics, None
+
+
+def _serve_calendar_ics_url(start_ts: int | None = None,
+                            end_ts: int | None = None) -> dict | None:
+    """URL under which this MCP server serves the exported calendar (.ics).
+
+    Used when the Moodle site does not expose its native export token via web
+    services. Returns None when the server is not running or the export fails."""
+    if not State.server_port:
+        return None
+    ics, error = _calendar_ics_for_serving(min_age=0, start_ts=start_ts, end_ts=end_ts)
+    if error is not None or not ics:
+        return None
+    host = State.server_host or "127.0.0.1"
+    if host in ("0.0.0.0", "::", ""):
+        lan = _lan_ipv4_addresses()
+        host = lan[0] if lan else "127.0.0.1"
+    elif host == "localhost":
+        host = "127.0.0.1"
+    return {
+        "export_url": f"http://{host}:{State.server_port}/calendar.ics",
+        "served_by": "moodle-mcp-server",
+        "events_exported": _CALENDAR_ICS_CACHE.get("events", 0),
+        "range": {
+            "start": (_iso_from_timestamp(_CALENDAR_ICS_CACHE["start_ts"])
+                      if _CALENDAR_ICS_CACHE.get("start_ts") else None),
+            "end": (_iso_from_timestamp(_CALENDAR_ICS_CACHE["end_ts"])
+                    if _CALENDAR_ICS_CACHE.get("end_ts") else None),
+        },
+        "note": "Served by this MCP server at /calendar.ics (regenerated on request, at "
+                "most once per minute). Anyone who can reach this URL can read the "
+                "calendar events — on your LAN when network access is enabled in the UI.",
+    }
+
+
+class _CalendarIcsASGIWrapper:
+    """ASGI wrapper serving the exported Moodle calendar as GET /calendar.ics.
+
+    The MCP endpoint itself is unauthenticated on localhost, so this adds no new
+    exposure class; with network access enabled (bind 0.0.0.0) every device on
+    the LAN can read the calendar at this URL."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if (scope.get("type") == "http" and scope.get("method") == "GET"
+                and scope.get("path") == "/calendar.ics"):
+            ics, error = _calendar_ics_for_serving()
+            if error is not None:
+                body = json.dumps({"error": error}).encode("utf-8")
+                await send({"type": "http.response.start", "status": 503,
+                            "headers": [(b"content-type", b"application/json"),
+                                        (b"content-length", str(len(body)).encode())]})
+                await send({"type": "http.response.body", "body": body})
+                return
+            body = ics.encode("utf-8")
+            await send({"type": "http.response.start", "status": 200,
+                        "headers": [(b"content-type", b"text/calendar; charset=utf-8"),
+                                    (b"content-length", str(len(body)).encode())]})
+            await send({"type": "http.response.body", "body": body})
+            return
+        await self.app(scope, receive, send)
 
 
 def parse_iso_datetime(value: str, parameter: str = "time") -> datetime:
@@ -2733,6 +2868,8 @@ def _register_calendar_tools(server) -> None:
             events = _ws_calendar_events(start_ts, end_ts, courseid, None)
             events.sort(key=lambda event: int(event.get("timestart", 0)))
             ics = _build_ical(events)
+            _CALENDAR_ICS_CACHE.update(ics=ics, generated_at=time.time(),
+                                       events=len(events))
             result: dict = {
                 "events_exported": len(events),
                 "ics_chars": len(ics),
@@ -2755,22 +2892,59 @@ def _register_calendar_tools(server) -> None:
     @_logged_tool("get_calendar_export_url")
     def get_calendar_export_url(
         preset_what: Literal["all", "courses"] = "all",
-        preset_time: Literal["thisweek", "thismonth", "recentupcoming"] = "recentupcoming",
+        preset_time: Literal["thisweek", "thismonth", "monthnext", "recentupcoming",
+                             "custom"] = "recentupcoming",
+        start: str | None = None,
+        end: str | None = None,
     ) -> dict:
-        """Get Moodle's native iCal export URL (the calendar subscription link
-        shown in the Moodle UI under Calendar → Export calendar → Get URL).
+        """Get Moodle's native iCal export URL for your calendar (subscription link) —
+        the same URL the Moodle UI shows under Calendar → Export calendar → Get URL:
+        /calendar/export_execute.php?userid=…&authtoken=…&preset_what=…&preset_time=…
 
-        The URL works without a login for anyone who has it — share it only with
-        trusted calendar apps. When the Moodle version does not expose the
-        export token via web services, export_url is null and
-        export_calendar_ics should be used instead."""
+        The export token is read via core_calendar_get_calendar_export_token. When the
+        site does not expose it, this MCP server hosts the exported calendar itself at
+        http://<host>:<port>/calendar.ics and that URL is returned instead
+        (served_by="moodle-mcp-server"). Either URL works without a login for anyone
+        who has it — share it only with trusted calendar apps.
+
+        preset_what/preset_time select the range of the native URL ('custom' uses
+        start/end). Passing start/end (ISO-8601 with offset) implies preset_time=
+        'custom'; they also set the range of the server-hosted fallback (default:
+        90 days back through 365 days ahead)."""
         try:
             if preset_what not in ("all", "courses"):
                 raise ToolValidationError("preset_what", "Must be 'all' or 'courses'.")
-            if preset_time not in ("thisweek", "thismonth", "recentupcoming"):
+            allowed_times = ("thisweek", "thismonth", "monthnext", "recentupcoming", "custom")
+            if preset_time not in allowed_times:
                 raise ToolValidationError(
-                    "preset_time", "Must be 'thisweek', 'thismonth' or 'recentupcoming'.")
-            return _ws_calendar_export_url(preset_what, preset_time)
+                    "preset_time",
+                    "Must be one of: " + ", ".join(allowed_times) + ".")
+            start_ts = _calendar_timestamp(start, "start") if start is not None else None
+            end_ts = _calendar_timestamp(end, "end") if end is not None else None
+            if start is not None or end is not None:
+                preset_time = "custom"
+            if preset_time == "custom":
+                today_ts = int(_local_midnight_today().timestamp())
+                if start_ts is None:
+                    start_ts = today_ts - 90 * 86400
+                if end_ts is None:
+                    end_ts = today_ts + 365 * 86400
+                if end_ts <= start_ts:
+                    raise ToolValidationError("end", "Must be later than start.")
+            native = _ws_calendar_export_url(preset_what, preset_time,
+                                             start_ts=start_ts, end_ts=end_ts)
+            if native.get("export_url"):
+                return native
+            served = _serve_calendar_ics_url(start_ts=start_ts, end_ts=end_ts)
+            if served is not None:
+                return {
+                    **served,
+                    "native_export_url": None,
+                    "note": "This Moodle does not expose the calendar export token via "
+                            "web services, so the URL above is served by this MCP server "
+                            "and hosts the current calendar export. " + served["note"],
+                }
+            return native
         except Exception as exc:
             return _calendar_tool_error("get_calendar_export_url", exc)
 
@@ -2853,9 +3027,12 @@ class MCPServerThread(threading.Thread):
             )
             register_tools(server)
             starlette_app = server.streamable_http_app(stateless_http=True, json_response=True)
+            State.server_host = self.host
+            State.server_port = self.port
+            asgi_app = _CalendarIcsASGIWrapper(starlette_app)
 
             config = uvicorn.Config(
-                starlette_app,
+                asgi_app,
                 host=self.host,
                 port=self.port,
                 log_level="warning",

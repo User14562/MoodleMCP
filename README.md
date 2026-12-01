@@ -85,8 +85,14 @@ the connected AI agent:
   `.ics` URL (fetched without Moodle credentials; events that already exist with the same
   name/start are skipped). `export_calendar_ics(start, end, courseid, save_dir, filename)` —
   download the calendar as an RFC 5545 `.ics` file. `get_calendar_export_url(preset_what,
-  preset_time)` — Moodle's native iCal subscription URL (anyone with the URL can read the
-  calendar).
+  preset_time, start=None, end=None)` — an iCal subscription URL: Moodle's native export
+  URL when the site exposes the export token via web services, otherwise a URL served by
+  this MCP server itself (`http://<host>:<port>/calendar.ics`, refreshed on request at
+  most once per minute; `start`/`end` choose its range, default 90 days back through 365
+  days ahead). The native URL is built exactly like the Moodle export page does
+  (`/calendar/export_execute.php?userid=…&authtoken=…&preset_what=…&preset_time=…`, token
+  from `core_calendar_get_calendar_export_token`; `preset_time` also supports `monthnext`
+  and `custom`, the latter with `start`/`end`). Anyone with the URL can read the calendar.
 
 - `search(query, course_id=None, max_results=50)` — full-text search across your enrolled
   courses: course names, section titles/summaries, activity names/descriptions and file names.
