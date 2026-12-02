@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import ttk
 from pathlib import Path
@@ -720,18 +721,20 @@ class App:
                 if State.cookie != checked_cookie:
                     return
                 State.logged_in_user = ""
+                error = str(e)
                 self.root.after(0, lambda: (
                     self._refresh_auth_ui(),
-                    self.status.config(text="Cookie not valid: " + str(e), fg="#c62828"),
-                    self._log("Cookie check failed: " + str(e))))
+                    self.status.config(text="Cookie not valid: " + error, fg="#c62828"),
+                    self._log("Cookie check failed: " + error)))
             except Exception as e:  # noqa: BLE001
                 if State.cookie != checked_cookie:
                     return
                 State.logged_in_user = ""
+                error = str(e)
                 self.root.after(0, lambda: (
                     self._refresh_auth_ui(),
-                    self.status.config(text=f"Check error: {e}", fg="#c62828"),
-                    self._log(f"Cookie check error: {e}")))
+                    self.status.config(text=f"Check error: {error}", fg="#c62828"),
+                    self._log(f"Cookie check error: {error}")))
 
         threading.Thread(target=worker, daemon=True).start()
 
