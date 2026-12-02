@@ -26,7 +26,7 @@ pypdf==7.2.0
 
 # Optional: rasterizes scanned PDFs (no text layer) for the OCR fallback in
 # read_file_text; pdf2image + poppler is the alternative rasterizer.
-pymupdf==2.2
+pymupdf==1.27.2.3
 
 # Optional: image OCR (used when downloading .png/.jpg/.jpeg/.tif/.tiff/.bmp files).
 # Requires the Tesseract OCR engine installed on the system.
@@ -42,6 +42,7 @@ playwright==1.65.2
 # to obtain the qrlogin link automatically ("Fetch QR code from profile & redeem").
 # zxing-cpp is the primary decoder (Moodle ships palette PNGs with transparency,
 # which OpenCV's detector fails on); opencv-python-headless works as a fallback.
-zxing-cpp==3.2.0.post1
+zxing-cpp==3.2.0.post1; sys_platform != "darwin" or platform_machine != "x86_64"
+zxing-cpp==3.0.0; sys_platform == "darwin" and platform_machine == "x86_64"
 numpy==2.4.6
 # opencv-python-headless==5.1.0.95   # optional fallback decoder
