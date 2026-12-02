@@ -9,6 +9,7 @@ import sys
 import threading
 import tkinter as tk
 from tkinter import ttk
+from pathlib import Path
 
 from .state import (
     State,
@@ -35,6 +36,7 @@ from .core import (
     _same_origin_url,
     _ws_user_context_id,
 )
+from .paths import ICONS_DIR
 from .tools import register_all_tools
 from .tools.calendar import _CalendarIcsASGIWrapper
 
@@ -196,7 +198,7 @@ def _set_window_icon(root: tk.Tk):
     win over the rest. Returns the PhotoImage reference (it must stay alive
     for the icon to persist) or None when no icon could be set.
     """
-    icons_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons")
+    icons_dir = str(ICONS_DIR)
     if not os.path.isdir(icons_dir):
         return None
     candidates = []

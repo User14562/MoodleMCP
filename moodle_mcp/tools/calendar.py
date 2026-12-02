@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime
+from typing import Literal
 
 from ..core import (
     State,
@@ -32,7 +33,7 @@ from ..core import (
     _calendar_ics_for_serving,
     _serve_calendar_ics_url,
 )
-from ..state import MoodleError, ToolValidationError
+from ..state import MoodleError, ToolValidationError, RepeatSpec
 
 class _CalendarIcsASGIWrapper:
     """ASGI wrapper serving the exported Moodle calendar as GET /calendar.ics.
@@ -172,7 +173,6 @@ def _calendar_tool_error(tool_name: str, error: Exception) -> dict:
     return {"error": details}
 
 
-    return value
 
 
 def _register_calendar_tools(server) -> None:

@@ -11,7 +11,6 @@ from ..core import (
     _logged_tool,
     _positive_integer,
     _ws_user_courses,
-    _ws_course_teachers,
     _ws_course_sections,
     _ws_sections,
     _ws_module_entry,
@@ -153,8 +152,5 @@ def _register_course_tools(server) -> None:
                 ensure_ascii=False, indent=2)
         except Exception as e:  # noqa: BLE001
             return json.dumps({"error": str(e)}, ensure_ascii=False)
-
-    _register_calendar_tools(server)
-    _register_myfiles_tools(server)
 
 

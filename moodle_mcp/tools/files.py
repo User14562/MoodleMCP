@@ -12,7 +12,6 @@ from ..core import (
     _logged_tool,
     _positive_integer,
     _ws_folder_files,
-    _ws_folder_file_entry,
     _ws_resolve_file_url,
     _ws_download_bytes,
     extract_file_text,

@@ -12,7 +12,6 @@ from .courses import _register_course_tools
 from .files import _register_file_tools
 from .myfiles import _register_myfiles_tools
 from .assignments import _register_assignment_tools
-# New domains (added per plan_ws_tools_schueler.md):
 from .forum import _register_forum_tools
 from .chat import _register_chat_tools
 from .quiz import _register_quiz_tools

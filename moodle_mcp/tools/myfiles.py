@@ -108,14 +108,3 @@ def _register_myfiles_tools(server) -> None:
             return json.dumps({"error": str(e)}, ensure_ascii=False)
 
 
-# ---------------------------------------------------------------------------
-# Tkinter UI
-# ---------------------------------------------------------------------------
-def _set_app_user_model_id(app_id: str = "MoodleMCP.Server") -> None:
-    """Set an explicit AppUserModelID for the process (Windows only).
-
-    Without one the taskbar associates the button with python(w).exe and
-    shows the generic interpreter icon (pinned shortcuts, shell icon cache)
-    instead of the window icon. Must be called before tk.Tk().
-    """
-    if sys.platform != "win32":
