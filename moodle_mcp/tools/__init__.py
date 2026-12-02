@@ -17,6 +17,9 @@ from .chat import _register_chat_tools
 from .quiz import _register_quiz_tools
 from .wiki import _register_wiki_tools
 from .messages import _register_message_tools
+from .book import _register_book_tools
+from .publication import _register_publication_tools
+from .search_index import _register_index_tools
 
 
 def register_all_tools(server) -> None:
@@ -31,3 +34,6 @@ def register_all_tools(server) -> None:
     _register_quiz_tools(server)
     _register_wiki_tools(server)
     _register_message_tools(server)
+    _register_book_tools(server)
+    _register_publication_tools(server)
+    _register_index_tools(server)

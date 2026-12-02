@@ -263,7 +263,12 @@ Microsoft sign-in normally, and Moodle remains responsible for issuing the sessi
 - State-changing operations require Moodle-issued keys and normal Moodle permissions.
 - The session key is parsed and sent internally.
 - The wstoken is stored only in the local config file `~/.moodle_mcp_wstoken.json` (mode `0600`
-  where supported); it is never logged, displayed, or sent to non-Moodle hosts.
+  where supported), ENCRYPTED AT REST with a key derived from this device's MAC address
+  (SHA-256 over the normalized MAC; AES-256-GCM via the optional `cryptography` package,
+  stdlib SHA-256-CTR + HMAC-SHA-256 fallback otherwise — see `moodle_mcp/crypto.py`).
+  The file is therefore unreadable on any other machine; legacy plaintext stores are still
+  read and re-encrypted on the next save. The token is never logged, displayed, or sent to
+  non-Moodle hosts.
 - HTTP 401, login redirects, missing keys, `invalidkey`/`invalidtoken`, unexpected redirects, and
   Moodle permission errors are surfaced to the caller.
 

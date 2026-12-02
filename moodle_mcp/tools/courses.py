@@ -119,25 +119,38 @@ def _register_course_tools(server) -> None:
     @server.tool()
     @_logged_tool("search")
     def search(query: str, course_id: int | None = None,
-               max_results: int = 50) -> str:
+               max_results: int = 50, include_file_content: bool = False,
+               max_files: int = 25) -> str:
         """Search your Moodle courses for a text (case-insensitive).
 
         Searches course names, section titles and summaries, activity names and
         descriptions, and file names inside course activities/folders of your
-        enrolled courses.
+        enrolled courses. With include_file_content=true it also searches the
+        TEXT INSIDE the files (PDF, DOCX, PPTX, XLSX, ODT, HTML, TXT, … — text is
+        extracted on the fly): fast via the local index (build_index) when it is
+        filled, otherwise by downloading and scanning up to max_files files.
 
         Arguments:
-            query:       the text to look for (required, not empty).
-            course_id:   OPTIONAL numeric course id from list_courses to restrict
-                         the search to one course; omit to search all your courses.
-            max_results: OPTIONAL maximum number of matches returned (1-200).
+            query:                the text to look for (required, not empty).
+            course_id:            OPTIONAL numeric course id from list_courses to
+                                  restrict the search to one course; omit to search
+                                  all your courses.
+            max_results:          OPTIONAL maximum number of matches returned (1-200).
+            include_file_content: OPTIONAL, default false — also match inside the
+                                  extracted text of course files.
+            max_files:            OPTIONAL, only with include_file_content — maximum
+                                  number of files scanned directly when the index
+                                  is empty (1-100).
 
         Returns a JSON object with 'results': each match has course_id,
         course_name, section_id, section_title, module_id (course_module_id),
         module_name, modtype, 'match' (course_name / section_title /
-        section_summary / activity_name / activity_description / file_name) and
-        a text 'snippet'. Use module_id with download_file / read_file_text /
-        list_folder_files to open a matched file."""
+        section_summary / activity_name / activity_description / file_name /
+        file_content), 'file_name'/'file_url' for file hits, and a text
+        'snippet' around the match. Use module_id with download_file /
+        read_file_text / list_folder_files — or file_url with download_file —
+        to open a matched file. semantic_search() queries the index with
+        embeddings for meaning-based matches."""
         try:
             if not isinstance(query, str) or not query.strip():
                 raise ToolValidationError("query", "Must not be empty.")
@@ -148,8 +161,14 @@ def _register_course_tools(server) -> None:
                 raise ToolValidationError(
                     "max_results",
                     f"Must be an integer between 1 and {_SEARCH_MAX_RESULTS}.")
+            if (isinstance(max_files, bool) or not isinstance(max_files, int)
+                    or max_files < 1 or max_files > 100):
+                raise ToolValidationError(
+                    "max_files", "Must be an integer between 1 and 100.")
             return json.dumps(
-                _ws_search(query.strip(), course_id, max_results),
+                _ws_search(query.strip(), course_id, max_results,
+                           include_file_content=bool(include_file_content),
+                           max_files=max_files),
                 ensure_ascii=False, indent=2)
         except Exception as e:  # noqa: BLE001
             return json.dumps({"error": str(e)}, ensure_ascii=False)

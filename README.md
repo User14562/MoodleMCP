@@ -106,9 +106,32 @@ the connected AI agent:
   from `core_calendar_get_calendar_export_token`; `preset_time` also supports `monthnext`
   and `custom`, the latter with `start`/`end`). Anyone with the URL can read the calendar.
 
-- `search(query, course_id=None, max_results=50)` — full-text search across your enrolled
-  courses: course names, course teacher names, section titles/summaries, activity
-  names/descriptions and file names.
+- `search(query, course_id=None, max_results=50, include_file_content=False, max_files=25)` —
+  full-text search across your enrolled courses: course names, course teacher names, section
+  titles/summaries, activity names/descriptions and file names. With `include_file_content=true`
+  the extracted TEXT of the course files (PDF/DOCX/PPTX/XLSX/ODT/HTML/TXT, images via OCR) is
+  searched too — fast via the local index when it is filled, otherwise up to `max_files` files
+  are downloaded and scanned directly.
+- `build_index(course_id=None, max_files=400, force=False)` — build/update the local semantic
+  index (`~/.moodle_mcp_index.sqlite3`) of all course file texts (chunked, hashed embeddings +
+  BM25; incremental, unchanged files are skipped). `index_status()` — counts and per-course
+  coverage. `semantic_search(query, course_id=None, top_k=10, min_score=0.05)` — meaning-based
+  search over the index (embedding cosine + BM25 blend, no external API needed).
+- `read_file_text(url, max_chars=30000, module_id=None)` — extract readable text from a Moodle
+  file in memory (TXT/HTML/DOCX/PPTX/XLSX/ODT/PDF/images). Scanned PDFs and images without a text
+  layer are OCR'd automatically (300 dpi; Tesseract engine when installed, otherwise pure-Python
+  EasyOCR — `pip install easyocr torch`, models download on first use). `convert_file_to_pdf(url, save_dir="",
+  filename="", module_id=None)` — download a file and convert it to PDF (DOCX etc. via
+  LibreOffice headless; PDFs are saved as-is).
+- `list_books(course_id=None)`, `list_book_chapters(module_id)`, `get_book_chapter(module_id,
+  chapter_id, max_chars=100000)`, `search_book(module_id, query, max_results=30)` — read Moodle
+  book activities (modtype_book): chapter list, single chapter text, full-book search.
+- `list_publications(course_id=None)`, `get_publication_files(module_id, student_name)` — read a
+  publication activity's (modtype_publication) submission files of a named student with full
+  file info (the student name is resolved to the Moodle user id first), and
+  `list_publication_submitters(module_id, max_users=100)` — who has files. Publications are
+  read-only via the wstoken: the plugin exposes no save web service, so students upload in the
+  Moodle web UI.
 
 - `list_my_files(path="/", recursive=False)` — list files/folders in the "My files" private
   area. `my_files_storage()` — file/folder counts and used bytes (plus quota when exposed).
@@ -125,7 +148,11 @@ Calendar tools are part of the same Streamable HTTP MCP server at `http://127.0.
 Use the existing `list_courses()` tool to find course ids. Calendar tools and assignment uploads use
 the active Moodle session cookie and Moodle's normal permission checks; they do not require a
 web-service token or manually supplied session key. Moodle's session key is fetched automatically
-for requests that require it. Uploads save a draft only and never submit it for grading.
+for requests that require it. Uploads save a draft via the wstoken; `upload_assignment_file(..., submit_for_grading=true)`
+additionally submits the draft for grading (mod_assign_submit_for_grading). Pass `url=...`
+instead of `file_path=...` to submit a link: the server converts it automatically into a small
+HTML file that opens the URL (meta refresh + JS redirect + clickable link) and uploads that
+HTML file as the submission.
 Calendar date/time arguments require an ISO-8601 timezone offset and minute precision, for example
 `2026-11-27T14:00:00+01:00`. Calendar event repeats are weekly.
 

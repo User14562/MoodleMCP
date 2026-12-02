@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 
 from ..core import (
     _logged_tool,
@@ -14,6 +15,7 @@ from ..core import (
     _ws_folder_files,
     _ws_resolve_file_url,
     _ws_download_bytes,
+    convert_to_pdf,
     extract_file_text,
     _human_bytes,
 )
@@ -114,8 +116,9 @@ def _register_file_tools(server) -> None:
 
         Supports text, CSV, JSON, HTML, DOCX, PPTX, XLSX and ODT. PDFs are read
         with pypdf; scanned PDFs without a text layer are OCR'd automatically
-        (needs pymupdf or pdf2image, Pillow, pytesseract and the Tesseract
-        engine). Images are OCR'd with Pillow, pytesseract and Tesseract.
+        at 300 dpi (needs pymupdf; OCR via the Tesseract engine when installed,
+        otherwise via pure-Python EasyOCR — 'pip install easyocr torch', models
+        download on first use). Images are OCR'd the same way.
         Files larger than 25 MB are refused.
         """
         try:
@@ -130,6 +133,51 @@ def _register_file_tools(server) -> None:
                 "text": text[:max_chars],
                 "truncated": len(text) > max_chars,
             }, ensure_ascii=False)
+        except Exception as e:  # noqa: BLE001
+            return json.dumps({"error": str(e)}, ensure_ascii=False)
+
+    @server.tool()
+    @_logged_tool("convert_file_to_pdf")
+    def convert_file_to_pdf(url: str = "", save_dir: str = "", filename: str = "",
+                            module_id: int | None = None) -> str:
+        """Download a Moodle file and convert it to PDF, saved to disk.
+
+        DOCX (and DOC, ODT, PPTX, XLSX, HTML, TXT, …) are converted with
+        LibreOffice headless (soffice) when it is installed; on Windows with
+        Microsoft Word, docx2pdf is used as a fallback for .docx. A .pdf input
+        is saved as-is (no conversion needed).
+
+        Arguments:
+            module_id: PREFERRED — numeric course_module_id from list_section_files
+                     (pass the id, not a URL).
+            url:      alternative file url from list_folder_files (must belong to
+                     the configured Moodle site).
+            save_dir: OPTIONAL directory where the PDF is saved. Created if it does
+                     not exist. Defaults to the server's current working directory.
+            filename: OPTIONAL custom name for the PDF ('.pdf' is appended when
+                     missing).
+
+        Returns JSON on success, e.g.:
+            {"saved_to": "…/file.pdf", "bytes": 812345, "converted": true,
+             "source": "file.docx"}
+        Read the PDF's text afterwards with read_file_text(module_id=...).
+        On failure returns {"error": "..."} — e.g. when no converter is
+        installed for the file type."""
+        try:
+            content, source_name, _content_type = _ws_download_bytes(
+                url, module_id=module_id, max_bytes=500_000_000)
+            directory = save_dir if save_dir else "."
+            result = convert_to_pdf(content, source_name, directory)
+            if filename:
+                name = re.sub(r"[^A-Za-z0-9._-]", "_", filename)
+                if not name.lower().endswith(".pdf"):
+                    name += ".pdf"
+                target = os.path.join(directory, name)
+                if os.path.abspath(target) != os.path.abspath(result["saved_to"]):
+                    os.replace(result["saved_to"], target)
+                    result["saved_to"] = target
+                    result["bytes"] = os.path.getsize(target)
+            return json.dumps(result, ensure_ascii=False)
         except Exception as e:  # noqa: BLE001
             return json.dumps({"error": str(e)}, ensure_ascii=False)
 

@@ -11,7 +11,9 @@ import html as _html
 import json
 import os
 import re
+import sys
 import tempfile
+import threading
 import time
 import zipfile
 from datetime import datetime, time as datetime_time, timezone
@@ -158,6 +160,114 @@ def _images_in(node) -> list:
 
 # Below this many non-whitespace characters a PDF is treated as scanned/image-only.
 _PDF_MIN_TEXT_CHARS = 20
+_PDF_OCR_MAX_PAGES = 60
+_PDF_OCR_DPI = 300
+
+_OCR_HELP = (
+    "This file has no text layer (scanned image), so OCR is needed. Two backends "
+    "are supported, no system installer required for the second one: "
+    "(1) the Tesseract engine — install 'Tesseract OCR' (UB Mannheim installer on "
+    "Windows) so tesseract.exe is on PATH or in a standard install folder, with "
+    "'pip install pytesseract'; or (2) pure-Python EasyOCR — 'pip install easyocr "
+    "torch' (CPU-only torch: pip install torch --index-url "
+    "https://download.pytorch.org/whl/cpu), its models download automatically on "
+    "first use. A PDF rasterizer is also needed: 'pip install pymupdf Pillow'."
+)
+
+_ocr_lock = threading.Lock()
+_easyocr_reader = None
+
+
+def _tesseract_executable() -> str | None:
+    """Find a tesseract executable: PATH, common Windows install folders, or
+    ~/.moodle_mcp/bin/tesseract.exe (a portable copy placed there works too)."""
+    import shutil
+    found = shutil.which("tesseract")
+    if found:
+        return found
+    candidates = ["/usr/bin/tesseract", "/usr/local/bin/tesseract",
+                  os.path.expanduser("~/.moodle_mcp/bin/tesseract.exe")]
+    if sys.platform == "win32":
+        for root in (os.environ.get("ProgramFiles"),
+                     os.environ.get("ProgramFiles(x86)"),
+                     os.environ.get("LOCALAPPDATA")):
+            if root:
+                candidates.append(os.path.join(root, "Tesseract-OCR", "tesseract.exe"))
+                candidates.append(os.path.join(root, "Programs", "Tesseract-OCR",
+                                               "tesseract.exe"))
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return None
+
+
+def _tesseract_languages(tesseract_cmd: str) -> str:
+    """Pick installed tesseract languages: prefer deu+eng, then eng, then deu."""
+    tessdata_dirs = []
+    env_prefix = os.environ.get("TESSDATA_PREFIX")
+    if env_prefix:
+        tessdata_dirs.append(env_prefix)
+    tessdata_dirs.append(os.path.join(os.path.dirname(tesseract_cmd), "tessdata"))
+    langs = set()
+    for directory in tessdata_dirs:
+        try:
+            for name in os.listdir(directory):
+                if name.endswith(".traineddata"):
+                    langs.add(name[:-len(".traineddata")])
+        except OSError:
+            continue
+    if "deu" in langs and "eng" in langs:
+        return "deu+eng"
+    if "eng" in langs:
+        return "eng"
+    if "deu" in langs:
+        return "deu"
+    return ""
+
+
+def _easyocr_reader():
+    """Lazy singleton EasyOCR reader (German + English, CPU)."""
+    global _easyocr_reader
+    with _ocr_lock:
+        if _easyocr_reader is None:
+            import easyocr
+            _LOGGER.info("Loading EasyOCR models (de+en, CPU) — first run downloads them.")
+            _easyocr_reader = easyocr.Reader(["de", "en"], gpu=False, verbose=False)
+        return _easyocr_reader
+
+
+def _ocr_image(image) -> str:
+    """OCR one PIL image. Uses the Tesseract engine when installed, otherwise
+    the pure-Python EasyOCR backend (no system dependency)."""
+    tesseract = _tesseract_executable()
+    if tesseract is not None:
+        try:
+            import pytesseract
+            pytesseract.pytesseract.tesseract_cmd = tesseract
+            lang = _tesseract_languages(tesseract) or None
+            text = pytesseract.image_to_string(image, lang=lang) or ""
+            if text.strip():
+                return text
+        except ImportError:
+            pass
+        except Exception as exc:
+            if "tesseractnotfound" in type(exc).__name__.lower():
+                pass  # engine vanished — fall through to EasyOCR
+            else:
+                raise
+    try:
+        import numpy as np
+        reader = _easyocr_reader()
+    except ImportError as exc:
+        raise RuntimeError(_OCR_HELP) from exc
+    results = reader.readtext(np.array(image.convert("RGB"))) or []
+
+    def reading_order(item):
+        box = item[0]
+        return (round(float(box[0][1]) / 20.0), float(box[0][0]))
+
+    results = sorted(results, key=reading_order)
+    return "\n".join(str(item[1]) for item in results)
 
 
 def _pdf_text_pypdf(content: bytes) -> str:
@@ -175,50 +285,38 @@ def _pdf_text_pypdf(content: bytes) -> str:
 def _pdf_ocr_text(content: bytes) -> str:
     """OCR a scanned PDF (pages without a usable text layer).
 
-    Rasterizes each page with PyMuPDF (pymupdf — pure wheel, preferred) or
-    pdf2image (needs poppler), then OCRs the page images with pytesseract
-    (needs the Tesseract engine installed on the system).
-    """
-    try:
-        import pytesseract
-        from PIL import Image
-    except ImportError as exc:
-        raise RuntimeError(
-            "This PDF has no text layer (scanned images). OCR needs Pillow and "
-            "pytesseract plus the Tesseract engine, and a PDF rasterizer: "
-            "pip install pymupdf Pillow pytesseract"
-        ) from exc
+    Rasterizes each page at 300 dpi with PyMuPDF (pymupdf — pure wheel,
+    preferred) or pdf2image (needs poppler), then OCRs the page images via
+    _ocr_image (Tesseract engine when installed, else pure-Python EasyOCR).
+    At most _PDF_OCR_MAX_PAGES pages are OCR'd."""
+    from PIL import Image
     try:
         import pymupdf
     except ImportError:
         pymupdf = None
+    if pymupdf is not None:
+        pages_text = []
+        with pymupdf.open(stream=content, filetype="pdf") as doc:
+            total = len(doc)
+            matrix = pymupdf.Matrix(_PDF_OCR_DPI / 72.0, _PDF_OCR_DPI / 72.0)
+            for index, page in enumerate(doc):
+                if index >= _PDF_OCR_MAX_PAGES:
+                    pages_text.append(
+                        f"[OCR stopped after {_PDF_OCR_MAX_PAGES} of {total} pages]")
+                    break
+                pixmap = page.get_pixmap(matrix=matrix, alpha=False)
+                image = Image.open(BytesIO(pixmap.tobytes("png")))
+                pages_text.append(_ocr_image(image))
+        return "\n".join(pages_text)
     try:
-        if pymupdf is not None:
-            pages_text = []
-            with pymupdf.open(stream=content, filetype="pdf") as doc:
-                for page in doc:
-                    pixmap = page.get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False)
-                    image = Image.open(BytesIO(pixmap.tobytes("png")))
-                    pages_text.append(pytesseract.image_to_string(image))
-            return "\n".join(pages_text)
-        try:
-            from pdf2image import convert_from_bytes
-        except ImportError as exc:
-            raise RuntimeError(
-                "This PDF has no text layer (scanned images). Rasterizing its pages "
-                "needs pymupdf (pip install pymupdf) or pdf2image plus poppler."
-            ) from exc
-        images = convert_from_bytes(content, dpi=200)
-        return "\n".join(pytesseract.image_to_string(image) for image in images)
-    except Exception as exc:
-        if "tesseractnotfound" in type(exc).__name__.lower() or "tesseract" in str(exc).lower():
-            raise RuntimeError(
-                "This PDF has no text layer (scanned images) and the Tesseract OCR "
-                "engine was not found. Install Tesseract OCR (e.g. the 'Tesseract OCR' "
-                "UB Mannheim installer on Windows) and make sure tesseract.exe is on "
-                "PATH, or provide a PDF with a real text layer."
-            ) from exc
-        raise
+        from pdf2image import convert_from_bytes
+    except ImportError as exc:
+        raise RuntimeError(
+            "Rasterizing a scanned PDF needs pymupdf (pip install pymupdf) or "
+            "pdf2image plus poppler. " + _OCR_HELP
+        ) from exc
+    images = convert_from_bytes(content, dpi=_PDF_OCR_DPI)[:_PDF_OCR_MAX_PAGES]
+    return "\n".join(_ocr_image(image) for image in images)
 
 
 def extract_file_text(content: bytes, filename: str) -> str:
@@ -242,13 +340,9 @@ def extract_file_text(content: bytes, filename: str) -> str:
     if extension in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"}:
         try:
             from PIL import Image
-            import pytesseract
         except ImportError as exc:
-            raise RuntimeError(
-                "Image OCR requires Pillow and pytesseract, plus the Tesseract "
-                "OCR engine. Install Python packages with: pip install Pillow pytesseract"
-            ) from exc
-        return pytesseract.image_to_string(Image.open(BytesIO(content)))
+            raise RuntimeError("Image OCR requires Pillow: pip install Pillow") from exc
+        return _ocr_image(Image.open(BytesIO(content)))
 
     xml_text = []
     try:
@@ -337,34 +431,46 @@ def _token_store_path() -> str:
 
 
 def _save_wstoken(token: str) -> None:
+    """Persist the wstoken encrypted with this device's MAC address (at rest).
+
+    The file is mode 0600 where supported; the token itself is never stored in
+    plaintext anymore (see moodle_mcp/crypto.py)."""
+    from .crypto import seal_token_store
     path = _token_store_path()
     try:
         with open(path, "w", encoding="utf-8") as handle:
-            json.dump({"base_url": State.base_url, "wstoken": token}, handle)
+            json.dump(seal_token_store(token, State.base_url), handle)
         try:
             os.chmod(path, 0o600)
         except OSError:
             pass
+        _LOGGER.info("wstoken stored encrypted (bound to this device's MAC address).")
     except OSError as exc:
         _LOGGER.warning("Could not persist the wstoken locally: %s", exc)
 
 
 def _load_saved_wstoken() -> str:
+    """Load the saved wstoken, decrypting it with this device's MAC address.
+
+    Legacy plaintext stores are still read (and re-encrypted on the next save).
+    When the file was encrypted on a different device the MAC check fails: the
+    token is treated as absent and a warning is logged — it is never exposed."""
+    from .crypto import TokenDecryptionError, open_token_store
     try:
         with open(_token_store_path(), "r", encoding="utf-8") as handle:
             data = json.load(handle)
     except (OSError, ValueError):
         return ""
-    if isinstance(data, dict):
-        base = data.get("base_url")
-        token = data.get("wstoken")
-        if isinstance(base, str) and base.strip():
-            State.base_url = base.strip().rstrip("/")
-        if isinstance(token, str) and token.strip():
-            return token.strip()
-    elif isinstance(data, str) and data.strip():
-        return data.strip()
-    return ""
+    try:
+        token, base = open_token_store(data)
+    except TokenDecryptionError as exc:
+        _LOGGER.warning(
+            "Stored wstoken is not readable on this device: %s "
+            "(the file is encrypted with another device's MAC address).", exc)
+        return ""
+    if base:
+        State.base_url = base.rstrip("/")
+    return token
 
 
 def _clear_saved_wstoken() -> None:
@@ -856,7 +962,9 @@ def moodle_ws(wsfunction: str, **kwargs):
         "wsfunction": wsfunction,
         "moodlewsrestformat": "json",
     }
-    payload.update(kwargs)
+    for key, value in kwargs.items():
+        # Form-encoded PARAM_BOOL expects 1/0 — Python's True would go out as "True".
+        payload[key] = ("1" if value else "0") if isinstance(value, bool) else value
     _LOGGER.info(
         "Moodle web-service request %s params=%s",
         wsfunction,
@@ -1044,10 +1152,45 @@ def _ws_module_entry(module: dict) -> dict:
 
 
 def _ws_folder_files(module_id: int) -> list[dict]:
-    """Files of a folder activity via mod_folder_get_folders_by_courses (wstoken only)."""
+    """Files of a folder activity (wstoken only).
+
+    Primary source: the module's 'contents' from core_course_get_contents
+    (carries fileurl/filesize/mimetype/timemodified/author per file).
+    Fallback: mod_folder_get_folders_by_courses (some Moodle versions omit the
+    contents there, and the cmid field is 'coursemodule' vs 'coursemoduleid')."""
+    _course_id, module = _ws_module_by_cmid(module_id)
+    if module is None or module.get("modname") != "folder":
+        raise MoodleError(
+            "mod_folder_get_folders_by_courses", "not_found",
+            "No folder activity with this module id was found in your courses.",
+        )
+    files = []
+    for item in module.get("contents") or []:
+        if not isinstance(item, dict) or item.get("type") != "file":
+            continue
+        file_url = item.get("fileurl")
+        if not file_url:
+            continue
+        file_url = str(file_url)
+        entry = {
+            "name": str(item.get("filename")
+                        or os.path.basename(urlparse(file_url).path)),
+            "url": file_url,
+            "is_file": True,
+        }
+        for extra, key in (("filesize", "filesize"), ("mimetype", "mimetype"),
+                           ("timemodified", "timemodified"), ("author", "author")):
+            if item.get(key) is not None:
+                entry[extra] = item[key]
+        files.append(entry)
+    if files:
+        return files
+    # Fallback via the folder web service.
     courses = _ws_user_courses()
     params = {f"courseids[{index}]": course["id"] for index, course in enumerate(courses)}
     folders = moodle_ws("mod_folder_get_folders_by_courses", **params)
+    if isinstance(folders, dict):
+        folders = folders.get("folders")
     if not isinstance(folders, list):
         raise MoodleError(
             "mod_folder_get_folders_by_courses", "invalid_response",
@@ -1056,9 +1199,10 @@ def _ws_folder_files(module_id: int) -> list[dict]:
     for folder in folders:
         if not isinstance(folder, dict):
             continue
-        if str(folder.get("coursemoduleid") or folder.get("id")) != str(module_id):
+        cmid = (folder.get("coursemodule") or folder.get("coursemoduleid")
+                or folder.get("id"))
+        if str(cmid) != str(module_id):
             continue
-        files = []
         for item in folder.get("contents") or []:
             if not isinstance(item, dict) or item.get("type") == "folder":
                 continue
@@ -1066,17 +1210,19 @@ def _ws_folder_files(module_id: int) -> list[dict]:
             if not file_url:
                 continue
             file_url = str(file_url)
-            files.append({
+            entry = {
                 "name": str(item.get("filename")
                             or os.path.basename(urlparse(file_url).path)),
                 "url": file_url,
                 "is_file": True,
-            })
+            }
+            for extra, key in (("filesize", "filesize"), ("mimetype", "mimetype"),
+                               ("timemodified", "timemodified"), ("author", "author")):
+                if item.get(key) is not None:
+                    entry[extra] = item[key]
+            files.append(entry)
         return files
-    raise MoodleError(
-        "mod_folder_get_folders_by_courses", "not_found",
-        "No folder activity with this module id was found in your courses.",
-    )
+    return files
 
 
 def _ws_resolve_file_url(url: str = "", module_id: int | None = None) -> str:
@@ -1291,9 +1437,13 @@ def _ws_assignment_details(module_id: int) -> dict:
 
 
 def _ws_upload_assignment_file(
-    module_id: int, local_path: str, file_size: int, replace_existing: bool
+    module_id: int, local_path: str, file_size: int, replace_existing: bool,
+    submit_for_grading: bool = False,
 ) -> str:
-    """Save a local file as an assignment draft via the REST API (never submits)."""
+    """Save a local file as an assignment submission via the REST API (wstoken
+    only — no cookie/sesskey). With submit_for_grading=True the submission is
+    also submitted for grading via mod_assign_submit_for_grading (this accepts
+    the assignment's submission statement on the user's behalf)."""
     import requests
 
     _course_id, _module, assignment = _ws_assignment(module_id)
@@ -1339,13 +1489,32 @@ def _ws_upload_assignment_file(
             "Moodle uploaded the file but could not save the draft: "
             + json.dumps(warnings, ensure_ascii=False)
         )
+    submitted = False
+    if submit_for_grading:
+        submit_warnings = moodle_ws(
+            "mod_assign_submit_for_grading",
+            assignmentid=assignment_id,
+            acceptsubmissionstatement=True,
+        )
+        if submit_warnings:
+            raise RuntimeError(
+                "The file was saved as a draft, but submitting it for grading "
+                "failed: " + json.dumps(submit_warnings, ensure_ascii=False)
+            )
+        submitted = True
+    if submitted:
+        message = ("Draft saved and submitted for grading. Moodle now locks the "
+                   "submission against further edits (until a teacher reverts it).")
+    else:
+        message = ("Draft saved. Review it in Moodle and submit it for grading "
+                   "there — or call again with submit_for_grading=true.")
     return json.dumps({
         "module_id": module_id,
         "filename": os.path.basename(local_path),
         "bytes": file_size,
         "saved_as_draft": True,
-        "submitted_for_grading": False,
-        "message": "Draft saved. Review it in Moodle and submit it for grading there.",
+        "submitted_for_grading": submitted,
+        "message": message,
     }, ensure_ascii=False)
 
 
@@ -1368,9 +1537,13 @@ def _search_snippet(text: str, needle: str, width: int = 90) -> str:
     return snippet
 
 
-def _ws_search(query: str, course_id: int | None, max_results: int) -> dict:
+def _ws_search(query: str, course_id: int | None, max_results: int,
+               include_file_content: bool = False, max_files: int = 25) -> dict:
     """Full-text search over the enrolled courses (wstoken only): course names,
-    section titles/summaries, and activity names, descriptions and file names."""
+    section titles/summaries, activity names, descriptions and file names —
+    plus, when include_file_content is true, the extracted text of the course
+    files themselves (via the semantic index when it exists, otherwise by
+    downloading and scanning up to max_files files directly)."""
     needle = query.casefold()
     courses = _ws_user_courses()
     if course_id is not None:
@@ -1435,15 +1608,541 @@ def _ws_search(query: str, course_id: int | None, max_results: int) -> dict:
                 break
         if len(results) >= max_results:
             break
+    if include_file_content and len(results) < max_results:
+        content_results = _search_file_contents(
+            needle, scanned, max_results - len(results), max_files)
+        results.extend(content_results)
     total = len(results)
     return {
         "query": query,
         "course_scope": course_id if course_id is not None else "all enrolled courses",
         "scanned_courses": len(scanned),
+        "file_content_searched": include_file_content,
         "match_count": total,
         "returned_count": min(total, max_results),
         "truncated": total > max_results,
         "results": results[:max_results],
+    }
+
+
+# ---------------------------------------------------------------------------
+# File-content search: collect course files, extract text, match the needle.
+# Uses the semantic index (moodle_mcp.index) when it has chunks for the scope,
+# otherwise downloads and scans the files directly (bounded by max_files).
+# ---------------------------------------------------------------------------
+
+_SEARCH_CONTENT_MAX_FILE_BYTES = 10_000_000
+
+
+def _iter_course_files(course: dict) -> list[dict]:
+    """All downloadable files of one course (wstoken only).
+
+    One entry per file: {fileurl, filename, mimetype, size_bytes, timemodified,
+    course_id, course_name, section_id, section_title, module_id, module_name,
+    modtype, ...}. Folder modules contribute their files via contents (with a
+    mod_folder_get_folders_by_courses fallback); book modules contribute one
+    pseudo-file per chapter (modtype 'book', chapter_id/chapter_title set)."""
+    entries = []
+    for section in _ws_course_sections(course["id"]):
+        base = {
+            "course_id": course["id"],
+            "course_name": course["name"],
+            "section_id": section["id"],
+            "section_title": section["title"],
+        }
+        for module in section["modules"]:
+            if not isinstance(module, dict):
+                continue
+            mod = {
+                **base,
+                "module_id": str(module.get("id") or ""),
+                "module_name": str(module.get("name") or ""),
+                "modtype": str(module.get("modname") or ""),
+            }
+            modname = mod["modtype"]
+            if modname == "book":
+                chapter_files = {
+                    str(item.get("filepath") or "").strip("/").split("/")[0]: item
+                    for item in module.get("contents") or []
+                    if isinstance(item, dict) and item.get("type") == "file"
+                    and item.get("fileurl")
+                }
+                for chapter in _book_chapters(module):
+                    file_url = _book_chapter_fileurl(module, chapter["chapter_id"])
+                    if not file_url:
+                        continue
+                    file_item = chapter_files.get(str(chapter["chapter_id"])) or {}
+                    entries.append({
+                        **mod,
+                        "fileurl": file_url,
+                        "filename": f"{chapter['title']} (Kapitel {chapter['chapter_id']})",
+                        "mimetype": "text/html",
+                        "size_bytes": file_item.get("filesize"),
+                        "timemodified": file_item.get("timemodified"),
+                        "chapter_id": chapter["chapter_id"],
+                        "chapter_title": chapter["title"],
+                    })
+                continue
+            contents = [
+                item for item in module.get("contents") or []
+                if isinstance(item, dict) and item.get("type") == "file"
+                and item.get("fileurl")
+            ]
+            if not contents and modname == "folder":
+                # Some Moodle configs omit folder contents in get_contents.
+                try:
+                    for f in _ws_folder_files(int(mod["module_id"])):
+                        entries.append({
+                            **mod,
+                            "fileurl": f["url"],
+                            "filename": f["name"],
+                            "mimetype": None,
+                            "size_bytes": None,
+                            "timemodified": None,
+                        })
+                except MoodleError:
+                    pass
+                continue
+            for item in contents:
+                file_url = str(item["fileurl"])
+                entries.append({
+                    **mod,
+                    "fileurl": file_url,
+                    "filename": str(item.get("filename")
+                                    or os.path.basename(urlparse(file_url).path)),
+                    "mimetype": item.get("mimetype"),
+                    "size_bytes": item.get("filesize"),
+                    "timemodified": item.get("timemodified"),
+                    "author": item.get("author"),
+                    "uploaded_by_userid": item.get("userid"),
+                })
+    return entries
+
+
+def _content_match_snippet(text: str, needle: str) -> str:
+    return _search_snippet(text, needle)
+
+
+def _search_file_contents(needle: str, courses: list[dict],
+                          max_results: int, max_files: int) -> list[dict]:
+    """Match the needle against the extracted text of course files.
+
+    Prefers the local semantic index (fast, no downloads); falls back to a
+    direct bounded scan of the files when the index is empty."""
+    # Fast path: the local index (built by build_index) already holds the text.
+    try:
+        from .index import keyword_content_search
+        indexed = keyword_content_search(needle, [c["id"] for c in courses],
+                                         max_results)
+        if indexed is not None:
+            return indexed
+    except Exception:  # noqa: BLE001 - index is best-effort, direct scan below
+        pass
+    results = []
+    scanned_files = 0
+    for course in courses:
+        if len(results) >= max_results or scanned_files >= max_files:
+            break
+        try:
+            files = _iter_course_files(course)
+        except MoodleError:
+            continue
+        for entry in files:
+            if len(results) >= max_results or scanned_files >= max_files:
+                break
+            size = entry.get("size_bytes")
+            if isinstance(size, int) and size > _SEARCH_CONTENT_MAX_FILE_BYTES:
+                continue
+            scanned_files += 1
+            try:
+                content, filename, _ct = _ws_download_bytes(
+                    entry["fileurl"], max_bytes=_SEARCH_CONTENT_MAX_FILE_BYTES)
+                text = extract_file_text(content, filename)
+            except Exception:  # noqa: BLE001 - unreadable/unsupported files are skipped
+                continue
+            if needle in text.casefold():
+                results.append({
+                    "course_id": entry["course_id"],
+                    "course_name": entry["course_name"],
+                    "section_id": entry["section_id"],
+                    "section_title": entry["section_title"],
+                    "module_id": entry["module_id"],
+                    "module_name": entry["module_name"],
+                    "modtype": entry["modtype"],
+                    "file_name": entry["filename"],
+                    "file_url": entry["fileurl"],
+                    "match": "file_content",
+                    "snippet": _content_match_snippet(text, needle),
+                })
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Link submission: turn a URL into a small HTML file that opens the link
+# ---------------------------------------------------------------------------
+
+def validate_http_url(url: str, parameter: str = "url") -> str:
+    """Accept only absolute http(s) URLs; returns the normalized URL."""
+    if not isinstance(url, str) or not url.strip():
+        raise ToolValidationError(parameter, "Must not be empty.")
+    candidate = url.strip()
+    parsed = urlparse(candidate)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ToolValidationError(
+            parameter, "Only absolute http:// or https:// URLs are allowed.")
+    return candidate
+
+
+def build_link_html(url: str, title: str = "") -> str:
+    """HTML page that immediately opens the given URL (meta refresh + JS
+    redirect + clickable fallback link). Used to submit a link as an
+    assignment file."""
+    target = validate_http_url(url)
+    safe_title = _html.escape(title or target, quote=True)
+    attr = _html.escape(target, quote=True)
+    js = json.dumps(target)  # safe JS string literal
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="de">\n<head>\n<meta charset="utf-8">\n'
+        f"<title>{safe_title}</title>\n"
+        f'<meta http-equiv="refresh" content="0; url={attr}">\n'
+        f"<script>window.location.replace({js});</script>\n"
+        "</head>\n<body>\n"
+        f'<p>Weiterleitung zu <a href="{attr}">{attr}</a> …</p>\n'
+        f'<p>Falls die Weiterleitung nicht startet, hier klicken: '
+        f'<a href="{attr}">{attr}</a></p>\n'
+        "</body>\n</html>\n"
+    )
+
+
+def link_html_filename(url: str) -> str:
+    """File name for the generated link HTML, e.g. 'link-example-com.html'."""
+    host = urlparse(validate_http_url(url)).netloc.split(":")[0]
+    name = re.sub(r"[^A-Za-z0-9.-]", "-", host).strip("-.") or "link"
+    return f"link-{name}.html"
+
+
+# ---------------------------------------------------------------------------
+# DOCX/PDF conversion (LibreOffice headless, docx2pdf fallback on Windows)
+# ---------------------------------------------------------------------------
+
+_CONVERTIBLE_EXTENSIONS = {
+    ".docx", ".doc", ".odt", ".rtf",
+    ".pptx", ".ppt",
+    ".xlsx", ".xls",
+    ".html", ".htm", ".txt", ".md",
+}
+
+
+def _find_soffice() -> str | None:
+    """Locate a LibreOffice/OpenOffice executable (soffice) on this machine."""
+    import shutil
+    for name in ("soffice", "libreoffice"):
+        found = shutil.which(name)
+        if found:
+            return found
+    candidates = []
+    if sys.platform == "win32":
+        for root in (os.environ.get("ProgramFiles", r"C:\Program Files"),
+                     os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+                     os.environ.get("LOCALAPPDATA", "")):
+            if root:
+                candidates.append(os.path.join(
+                    root, "LibreOffice", "program", "soffice.exe"))
+    elif sys.platform == "darwin":
+        candidates.append("/Applications/LibreOffice.app/Contents/MacOS/soffice")
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return None
+
+
+def convert_to_pdf(content: bytes, filename: str, out_dir: str) -> dict:
+    """Convert a document (DOCX/ODT/PPTX/XLSX/HTML/TXT/...) to PDF.
+
+    A .pdf input is simply copied (no conversion needed). Conversion runs via
+    LibreOffice headless (soffice); on Windows the docx2pdf package (Microsoft
+    Word) is used as a fallback for .docx when no LibreOffice is installed.
+    Returns {"path": ..., "bytes": ..., "converted": bool, "source": filename}."""
+    extension = os.path.splitext(filename.lower())[1]
+    os.makedirs(out_dir, exist_ok=True)
+    stem = os.path.splitext(os.path.basename(filename))[0] or "document"
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]", "_", stem)
+    target = os.path.join(out_dir, safe_stem + ".pdf")
+    counter = 1
+    while os.path.exists(target):
+        target = os.path.join(out_dir, f"{safe_stem}_{counter}.pdf")
+        counter += 1
+    if extension == ".pdf":
+        with open(target, "wb") as handle:
+            handle.write(content)
+        return {"saved_to": target, "bytes": len(content), "converted": False,
+                "source": filename}
+    if extension not in _CONVERTIBLE_EXTENSIONS:
+        raise ValueError(
+            f"Cannot convert {extension or 'this file type'} to PDF. Supported: "
+            + ", ".join(sorted(_CONVERTIBLE_EXTENSIONS)) + ", .pdf (copy).")
+    soffice = _find_soffice()
+    if soffice is None and sys.platform == "win32" and extension == ".docx":
+        try:
+            import docx2pdf  # type: ignore
+            with tempfile.TemporaryDirectory() as tmp:
+                src = os.path.join(tmp, "in.docx")
+                with open(src, "wb") as handle:
+                    handle.write(content)
+                docx2pdf.convert(src, target)
+            return {"saved_to": target, "bytes": os.path.getsize(target),
+                    "converted": True, "source": filename}
+        except ImportError:
+            pass
+    if soffice is None:
+        raise RuntimeError(
+            "DOCX→PDF conversion needs LibreOffice (soffice) on this machine — "
+            "install LibreOffice or, on Windows with Microsoft Word, "
+            "'pip install docx2pdf'. The text of the file can still be read "
+            "directly with read_file_text.")
+    import subprocess
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "in" + extension)
+        with open(src, "wb") as handle:
+            handle.write(content)
+        try:
+            proc = subprocess.run(
+                [soffice, "--headless", "--norestore", "--convert-to", "pdf",
+                 "--outdir", tmp, src],
+                capture_output=True, timeout=240,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(f"LibreOffice conversion failed to start: {exc}") from exc
+        produced = os.path.join(tmp, "in.pdf")
+        if proc.returncode != 0 or not os.path.isfile(produced):
+            detail = (proc.stderr or proc.stdout or b"").decode("utf-8", "replace")[:300]
+            raise RuntimeError(
+                f"LibreOffice could not convert the file (exit {proc.returncode}). "
+                f"{detail}".strip())
+        with open(produced, "rb") as handle:
+            pdf_bytes = handle.read()
+    with open(target, "wb") as handle:
+        handle.write(pdf_bytes)
+    return {"saved_to": target, "bytes": len(pdf_bytes), "converted": True,
+            "source": filename}
+
+
+# ---------------------------------------------------------------------------
+# Book modules (modtype_book): chapter structure + chapter content files
+# ---------------------------------------------------------------------------
+
+def _ws_module_of_type(module_id: int, modname: str):
+    """Locate a course module by cmid and require its modname."""
+    course_id, module = _ws_module_by_cmid(module_id)
+    if module is None or module.get("modname") != modname:
+        raise MoodleError(
+            f"mod_{modname}", "not_found",
+            f"No {modname} activity with module id {module_id} was found in your courses.")
+    return course_id, module
+
+
+def _book_chapters(module: dict) -> list[dict]:
+    """Flattened chapter list of a book module from the 'structure' content entry.
+
+    Each chapter: {chapter_id, title, level, hidden}. chapter_id is the number
+    in the href ("2878/index.html"), which is also the pluginfile itemid."""
+    for item in module.get("contents") or []:
+        if (isinstance(item, dict) and item.get("filename") == "structure"
+                and item.get("content")):
+            try:
+                toc = json.loads(str(item["content"]))
+            except ValueError:
+                return []
+            chapters = []
+
+            def walk(nodes, level):
+                for node in nodes or []:
+                    if not isinstance(node, dict):
+                        continue
+                    href = str(node.get("href") or "")
+                    match = re.match(r"(\d+)/", href)
+                    if match:
+                        chapters.append({
+                            "chapter_id": int(match.group(1)),
+                            "title": str(node.get("title") or "").strip(),
+                            "level": int(node.get("level") or level),
+                            "hidden": str(node.get("hidden") or "0") == "1",
+                        })
+                    walk(node.get("subitems"), level + 1)
+
+            walk(toc, 0)
+            return chapters
+    return []
+
+
+def _book_chapter_fileurl(module: dict, chapter_id: int) -> str | None:
+    """pluginfile URL of a book chapter's HTML content (itemid = chapter id)."""
+    wanted = f"/{chapter_id}/"
+    for item in module.get("contents") or []:
+        if (isinstance(item, dict) and item.get("type") == "file"
+                and str(item.get("filepath") or "") == wanted
+                and item.get("fileurl")):
+            return str(item["fileurl"])
+    return None
+
+
+def _ws_download_text(url: str, max_bytes: int = 25_000_000) -> tuple[str, str]:
+    """Download a Moodle file URL (token auth) and return (text, filename)."""
+    content, filename, _ct = _ws_download_bytes(url, max_bytes=max_bytes)
+    return content.decode("utf-8", errors="replace"), filename
+
+
+# ---------------------------------------------------------------------------
+# Publication modules (modtype_publication): per-student submission files
+# ---------------------------------------------------------------------------
+
+def _ws_publication_module(module_id: int):
+    """Locate a publication activity by cmid; returns (course_id, module)."""
+    return _ws_module_of_type(module_id, "publication")
+
+
+def _resolve_user_by_name(name: str, course_id: int | None = None) -> dict:
+    """Resolve a student's name to a Moodle user (wstoken only).
+
+    Searches the participants of the given course first
+    (core_enrol_get_enrolled_users), then the message user directory
+    (core_message_message_search_users), then by e-mail/username
+    (core_user_get_users_by_field). Returns the best match
+    {id, fullname, username, email, matches: [...]} — raises when nobody
+    matches."""
+    if not isinstance(name, str) or not name.strip():
+        raise ToolValidationError("student_name", "Must not be empty.")
+    wanted = " ".join(name.split()).casefold()
+    candidates: list[dict] = []
+
+    def add(user: dict) -> None:
+        if isinstance(user, dict) and isinstance(user.get("id"), int):
+            if not any(c["id"] == user["id"] for c in candidates):
+                candidates.append({
+                    "id": user["id"],
+                    "fullname": str(user.get("fullname") or "").strip(),
+                    "username": str(user.get("username") or "").strip(),
+                    "email": str(user.get("email") or "").strip(),
+                    "firstname": str(user.get("firstname") or "").strip(),
+                    "lastname": str(user.get("lastname") or "").strip(),
+                })
+
+    if course_id is not None:
+        try:
+            for user in moodle_ws("core_enrol_get_enrolled_users", courseid=course_id):
+                add(user)
+        except MoodleError:
+            pass
+    try:
+        result = moodle_ws(
+            "core_message_message_search_users",
+            userid=State.userid or 0, search=name.strip(),
+            limitfrom=0, limitnum=30)
+        for key in ("noncontacts", "contacts"):
+            for user in result.get(key) or []:
+                add(user)
+    except MoodleError:
+        pass
+    if "@" in wanted:
+        try:
+            for user in moodle_ws("core_user_get_users_by_field",
+                                  field="email", **{"values[0]": name.strip()}):
+                add(user)
+        except MoodleError:
+            pass
+    else:
+        try:
+            for user in moodle_ws("core_user_get_users_by_field",
+                                  field="username", **{"values[0]": name.strip()}):
+                add(user)
+        except MoodleError:
+            pass
+
+    def score(user: dict) -> int:
+        full = " ".join([user["firstname"], user["lastname"]]).casefold()
+        if user["fullname"].casefold() == wanted or full == wanted:
+            return 4
+        if user["username"].casefold() == wanted or user["email"].casefold() == wanted:
+            return 3
+        if wanted in user["fullname"].casefold() or user["fullname"].casefold() in wanted:
+            return 2
+        if wanted in (user["firstname"] + " " + user["lastname"]).casefold():
+            return 1
+        return 0
+
+    scored = [(score(u), u) for u in candidates]
+    scored = [(s, u) for s, u in scored if s > 0]
+    if not scored:
+        raise ToolValidationError(
+            "student_name",
+            f"No Moodle user matching '{name}' was found"
+            + (f" among the participants of course {course_id}." if course_id else ".")
+            + " Pass the full name exactly as shown in Moodle.")
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    best = scored[0][1]
+    best["matches"] = [u["fullname"] for _s, u in scored[:10]]
+    return best
+
+
+def _ws_publication_files(module_id: int, userid: int) -> dict:
+    """All submission files of one user in a publication activity (wstoken only).
+
+    mod_publication stores each user's uploaded files in the module context,
+    component 'mod_publication', filearea 'attachment', itemid = userid. The
+    listing is permission-checked by Moodle: a student sees their own files
+    and other users' approved/published files."""
+    course_id, module = _ws_publication_module(module_id)
+    context_id = int(module.get("contextid") or 0)
+    if not context_id:
+        raise MoodleError(
+            "core_files_get_files", "no_context",
+            "The publication module has no context id in the course contents.")
+    files = []
+    for filearea, role in (("attachment", "submission"), ("intro", "intro")):
+        try:
+            result = moodle_ws(
+                "core_files_get_files",
+                contextid=context_id,
+                component="mod_publication",
+                filearea=filearea,
+                itemid=userid if filearea == "attachment" else 0,
+                filepath="/",
+                filename="",
+            )
+        except MoodleError:
+            continue
+        items = result.get("files") if isinstance(result, dict) else result
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("filename") or "")
+            if not name or name == "." or item.get("isdir"):
+                continue
+            raw_url = item.get("fileurl") or item.get("url")
+            timemodified = item.get("timemodified")
+            files.append({
+                "name": name,
+                "path": str(item.get("filepath") or "/") + name,
+                "url": _ws_add_token(str(raw_url)) if raw_url else None,
+                "size_bytes": int(item.get("filesize") or 0),
+                "mimetype": item.get("mimetype") or None,
+                "modified": _iso_from_timestamp(timemodified)
+                            if timemodified is not None else None,
+                "author": item.get("author") or None,
+                "uploaded_by_userid": item.get("userid"),
+                "role": role,
+            })
+    return {
+        "course_id": course_id,
+        "module_id": module_id,
+        "title": str(module.get("name") or ""),
+        "contextid": context_id,
+        "userid": userid,
+        "file_count": len(files),
+        "files": files,
     }
 
 

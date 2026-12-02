@@ -19,3 +19,6 @@ PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
 
 ICONS_DIR: Path = PROJECT_ROOT / "icons"
 TOKEN_STORE: Path = Path.home() / ".moodle_mcp_wstoken.json"
+
+# Local semantic index over the extracted text of Moodle course files.
+INDEX_DB: Path = Path.home() / ".moodle_mcp_index.sqlite3"
