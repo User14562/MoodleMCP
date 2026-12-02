@@ -39,6 +39,7 @@ from .core import (
 )
 from .paths import ICONS_DIR
 from .tools import register_all_tools
+from .prompts import register_prompts
 from .tools.calendar import _CalendarIcsASGIWrapper
 
 class MCPServerThread(threading.Thread):
@@ -125,6 +126,12 @@ class MCPServerThread(threading.Thread):
                     "who has files. Students upload in the Moodle web UI.\n"
                     "10. list_my_files / my_files_storage / upload_my_file / remove_my_file "
                     "read and manage the 'My files' private area.\n"
+                    "11. The server also exposes MCP prompts (prompts/list, prompts/get): "
+                    "'klausur_zusammenfassung' walks the agent through summarizing one "
+                    "course topic for an exam — find practice/old exams, "
+                    "solutions/grading rubrics, study notes/AI prompts, then all topic "
+                    "documents sorted by upload date, and assess the topic's progress "
+                    "in the course. Invoke it when the user wants exam prep for a topic.\n"
                     "MCP tool access is kept in memory and can be viewed in the UI. "
                     "The access log does not include tokens, arguments, or Moodle content.\n"
                     "If a tool returns {'error': ...}, show that message to the user. "
@@ -135,6 +142,7 @@ class MCPServerThread(threading.Thread):
                 ),
             )
             register_all_tools(server)
+            register_prompts(server)
             starlette_app = server.streamable_http_app(stateless_http=True, json_response=True)
             State.server_host = self.host
             State.server_port = self.port
@@ -562,6 +570,7 @@ class App:
                     self._log("Saved wstoken valid — " + self._token_status_text()),
                     self._maybe_auto_start_server()))
             except Exception as e:  # noqa: BLE001
+                error = str(e)
                 State.wstoken = ""
                 State.token_user = ""
                 State.token_site = ""
@@ -569,7 +578,7 @@ class App:
                 _clear_saved_wstoken()
                 self.root.after(0, lambda: (
                     self._refresh_auth_ui(),
-                    self._log("Saved wstoken check failed: " + str(e))))
+                    self._log("Saved wstoken check failed: " + error)))
 
         threading.Thread(target=worker, daemon=True).start()
 

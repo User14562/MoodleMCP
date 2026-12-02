@@ -156,6 +156,19 @@ HTML file as the submission.
 Calendar date/time arguments require an ISO-8601 timezone offset and minute precision, for example
 `2026-11-27T14:00:00+01:00`. Calendar event repeats are weekly.
 
+### MCP prompts
+
+Besides tools, the server exposes MCP **prompts** (visible to the client via `prompts/list`, invoked
+via `prompts/get`) — pre-built workflows that steer the agent through multi-step tasks:
+
+- `klausur_zusammenfassung(topic, course_id=None)` — summarizes one topic of a Moodle course for an
+  exam: searches for practice/old exams, solutions/grading rubrics, study notes/AI-assistant prompts,
+  then all documents on the topic sorted by upload date (`timemodified`), and finally assesses the
+  topic's progress in the course (what is covered early/late, gaps, open exam questions, study plan).
+  `course_id` is the numeric id from `list_courses()`; omit it to let the agent pick the course.
+
+The same guidance is also part of the server-level `instructions` sent to the client on connect.
+
 ## Notes
 
 - The session cookie is stored in memory only and is never written to disk. The wstoken (QR login)

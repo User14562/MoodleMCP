@@ -8,9 +8,12 @@ get_calendar_export_url.
 from __future__ import annotations
 
 import json
+import os
 import re
-from datetime import datetime
+import time
+from datetime import datetime, time as datetime_time, timezone
 from typing import Literal
+from urllib.parse import urlparse
 
 from ..core import (
     State,
@@ -33,7 +36,7 @@ from ..core import (
     _calendar_ics_for_serving,
     _serve_calendar_ics_url,
 )
-from ..state import MoodleError, ToolValidationError, RepeatSpec
+from ..state import MoodleError, ToolValidationError, RepeatSpec, _LOGGER
 
 class _CalendarIcsASGIWrapper:
     """ASGI wrapper serving the exported Moodle calendar as GET /calendar.ics.
