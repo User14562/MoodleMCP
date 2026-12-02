@@ -25,6 +25,11 @@ Run the script:
 python moodle_mcp_server.py
 ```
 
+Prebuilt Windows and macOS downloads are available on the
+[GitHub Releases page](https://github.com/User14562/MoodleMCP/releases). Choose the macOS DMG
+matching your Mac's processor (Apple Silicon or Intel). These builds are unsigned; macOS may
+require opening the app via Finder's **Open** command the first time.
+
 The small GUI window opens. Sign in with Microsoft in the temporary browser window to import your
 Moodle session automatically. Alternatively, paste your `MoodleSession` cookie — either the full
 `MoodleSession=abc123` pair or just the raw value (`abc123`). The session is checked automatically.

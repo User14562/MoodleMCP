@@ -124,6 +124,7 @@ class MCPServerThread(threading.Thread):
                 host=self.host,
                 port=self.port,
                 log_level="warning",
+                log_config=None,
                 timeout_graceful_shutdown=5,
             )
             srv = uvicorn.Server(config)
