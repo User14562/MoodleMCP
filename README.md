@@ -67,12 +67,19 @@ Any MCP client can now connect to that URL. Click **Stop server** (or close the 
 The server exposes course/file browsing, assignment, upload, and calendar tools to
 the connected AI agent:
 
-- `list_courses()` — list all Moodle courses visible to you (returns id + name). Call this first.
+- `list_courses()` — list all Moodle courses visible to you (returns id + name + `teachers`:
+  the course teachers, i.e. enrolled users with a non-student role — so courses are also
+  findable by teacher name, e.g. `search("Carbone")`). Call this first.
 - `list_course_sections(course_id)` — list the sections (folders) of a course.
 - `list_section_files(course_id, section_id)` — list the files inside one section. Modules with
-  `modtype="folder"` are sub-folders.
+  `modtype="folder"` are sub-folders. Each file entry includes the upload metadata from Moodle:
+  `timecreated`/`timemodified` (unix epoch and `*_iso` ISO-8601 UTC), `author`/`uploaded_by`
+  (who uploaded the file), `filesize` and `mimetype`.
 - `list_folder_files(module_id)` — list the files inside a sub-folder (pass the `course_module_id`
-  from `list_section_files`).
+  from `list_section_files`), likewise with `timemodified`/`author`/`uploaded_by` per file.
+- `get_assignment_details(module_id)` — assignment instructions, files (with upload metadata),
+  status, the course `participants` list, and your own `submissions` with the uploaded files
+  (other participants' submissions are not exposed to student tokens).
 - `download_file(url, save_dir="", filename="")` — download a file to disk (a module link or a direct
   `pluginfile.php` URL both work). `save_dir` is created if it does not exist; defaults to the current
   working directory.
@@ -95,7 +102,8 @@ the connected AI agent:
   and `custom`, the latter with `start`/`end`). Anyone with the URL can read the calendar.
 
 - `search(query, course_id=None, max_results=50)` — full-text search across your enrolled
-  courses: course names, section titles/summaries, activity names/descriptions and file names.
+  courses: course names, course teacher names, section titles/summaries, activity
+  names/descriptions and file names.
 
 - `list_my_files(path="/", recursive=False)` — list files/folders in the "My files" private
   area. `my_files_storage()` — file/folder counts and used bytes (plus quota when exposed).
