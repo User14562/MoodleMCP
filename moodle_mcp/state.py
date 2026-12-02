@@ -10,6 +10,7 @@ import re
 import socket
 from collections import deque
 from functools import wraps
+from bs4 import BeautifulSoup
 from typing_extensions import TypedDict
 
 class State:

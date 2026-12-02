@@ -27,7 +27,8 @@ python moodle_mcp_server.py
 
 The prebuilt Windows executable is available on the
 [GitHub Releases page](https://github.com/User14562/MoodleMCP/releases). Windows may show a
-SmartScreen warning because the executable is unsigned.
+SmartScreen warning because the executable is unsigned. The executable includes Chromium for
+browser sign-in.
 
 The small GUI window opens. Sign in with Microsoft in the temporary browser window to import your
 Moodle session automatically. Alternatively, paste your `MoodleSession` cookie — either the full

@@ -4,7 +4,15 @@ Uses pathlib.Path(__file__).resolve() so the paths work no matter where
 the project is cloned (git clone on any machine, any directory).
 """
 
+import os
+import sys
 from pathlib import Path
+
+_BUNDLE_DIR = getattr(sys, "_MEIPASS", None)
+if _BUNDLE_DIR:
+    os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(
+        Path(_BUNDLE_DIR) / "playwright-browsers"
+    )
 
 # moodle_mcp/paths.py → parent = moodle_mcp/, parent.parent = project root
 PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
