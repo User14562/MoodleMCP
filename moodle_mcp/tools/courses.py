@@ -16,6 +16,7 @@ from ..core import (
     _ws_module_entry,
     _ws_search,
 )
+from ..state import _SEARCH_MAX_RESULTS, ToolValidationError
 
 
 def _register_course_tools(server) -> None:
