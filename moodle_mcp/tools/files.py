@@ -36,7 +36,8 @@ def _register_file_tools(server) -> None:
                      (field 'course_module_id'). Pass the id, not a URL.
             url:      alternative for files listed by list_folder_files: their
                      pluginfile.php 'url' (a module link like
-                     /mod/resource/view.php?id=46719 also works). Only use urls
+                     /mod/resource/view.php?id=46719 also works). Must be an
+                     HTTPS URL on the configured Moodle site. Only use urls
                      that a listing tool returned — never construct your own.
             save_dir: OPTIONAL directory where the file is saved. Created if it
                      does not exist. Defaults to the server's current working

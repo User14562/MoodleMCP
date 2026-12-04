@@ -86,8 +86,8 @@ the connected AI agent:
   status, the course `participants` list, and your own `submissions` with the uploaded files
   (other participants' submissions are not exposed to student tokens).
 - `download_file(url, save_dir="", filename="")` — download a file to disk (a module link or a direct
-  `pluginfile.php` URL both work). `save_dir` is created if it does not exist; defaults to the current
-  working directory.
+  `pluginfile.php` URL both work). The URL must use HTTPS on the configured Moodle site; other hosts
+  are rejected. `save_dir` is created if it does not exist; defaults to the current working directory.
 - `get_calendar_events(start="", end="", courseid=None, eventtype=None, eventids=None, query=None)` —
   find calendar events by date range and optional filters.
 - `create_calendar_event(...)`, `update_calendar_event(...)`, and `delete_calendar_event(eventid)` —
@@ -140,7 +140,34 @@ the connected AI agent:
   `remove_my_file(path)` — remove a file (confirm with the user first; stock Moodle web
   services cannot delete private files, so this reports that and the file has to be removed
   in the Moodle UI).
+- `profile_get(user_id=0)` — read your own profile (default) or another profile visible to your
+  Moodle account. `profile_search(query, limit=20)` — search profiles visible through Moodle's
+  user directory. Both use Moodle web services and respect its visibility permissions.
+  `profile_update(fields={...})` — update supported fields on your own profile only, using the
+  wstoken. Moodle's `core_user_update_users` requires the token's account to have the
+  `moodle/user:update` capability; Moodle enforces its supported fields and validation. Custom
+  profile fields can be passed as a `customfields` map, and `picture_file_path` uploads a new
+  profile image. `profile_update_preferences(preferences, emailstop=None)` updates only your own
+  user preferences through Moodle's dedicated web service; use `null` to remove a preference.
+  Moodle's standard token API does not expose every edit-profile control (for example, some
+  website/instant-messaging fields); those require a site-specific web service.
+- `notifications_list(query="", read="all", limit=20, offset=0)` — list your system notifications,
+  optionally filter by read status (`all`, `read`, or `unread`) and search their subject/body.
+  Text search applies to the fetched page. `notifications_mark_read(notificationid)` marks one
+  notification as read. Moodle does not expose a supported web-service function to delete system
+  notifications, so they cannot be deleted through these tools.
 - Quiz tools:
+  Preferred high-level workflow: `quiz_open(quizid=None, attemptid=None)` opens or starts
+  an attempt and returns compact questions without raw HTML. `quiz_set_answer(attemptid,
+  slot, answer)` accepts simple structures such as `{"type":"code","value":"..."}`,
+  `{"type":"text","value":"..."}`, `{"type":"number","value":42}`,
+  `{"type":"choice","value":"A"}`, `{"type":"choices","values":["A","C"]}` or
+  `{"fields":[{"name":"q1:1_answer","value":"..."}]}`.
+  `quiz_check(attemptid)` checks answers with `finishattempt=false`.
+  `quiz_feedback(attemptid)` and `quiz_review(attemptid)` return compact feedback.
+  `quiz_submit(attemptid, confirm=true)` is the explicit final submission action.
+
+  Low-level tools remain available:
   `quiz_info(quizid)` and `quiz_list_attempts(quizid)` inspect access and attempts.
   `quiz_start_attempt(quizid)` starts a new attempt.
   `quiz_get_attempt_access_information(quizid)`, `quiz_get_attempt_data(attemptid, page=0)`

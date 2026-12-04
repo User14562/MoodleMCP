@@ -975,11 +975,19 @@ def moodle_ws(wsfunction: str, **kwargs):
                     payload[f"data[{index}]"] = item
         else:
             payload[key] = value
-    _LOGGER.info(
-        "Moodle web-service request %s params=%s",
-        wsfunction,
-        {key: value for key, value in payload.items() if key != "wstoken"},
-    )
+    if wsfunction in {
+        "core_user_get_users_by_field",
+        "core_user_update_users",
+        "core_user_update_user_preferences",
+        "core_message_message_search_users",
+    }:
+        _LOGGER.info("Moodle web-service request %s (parameters redacted)", wsfunction)
+    else:
+        _LOGGER.info(
+            "Moodle web-service request %s params=%s",
+            wsfunction,
+            {key: value for key, value in payload.items() if key != "wstoken"},
+        )
     try:
         response = requests.post(
             f"{State.base_url}/webservice/rest/server.php",
