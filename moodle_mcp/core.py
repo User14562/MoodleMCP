@@ -964,7 +964,17 @@ def moodle_ws(wsfunction: str, **kwargs):
     }
     for key, value in kwargs.items():
         # Form-encoded PARAM_BOOL expects 1/0 — Python's True would go out as "True".
-        payload[key] = ("1" if value else "0") if isinstance(value, bool) else value
+        if isinstance(value, bool):
+            payload[key] = "1" if value else "0"
+        elif key == "data" and isinstance(value, list):
+            for index, item in enumerate(value):
+                if isinstance(item, dict):
+                    for field_name, field_value in item.items():
+                        payload[f"data[{index}][{field_name}]"] = field_value
+                else:
+                    payload[f"data[{index}]"] = item
+        else:
+            payload[key] = value
     _LOGGER.info(
         "Moodle web-service request %s params=%s",
         wsfunction,

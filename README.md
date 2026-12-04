@@ -140,6 +140,29 @@ the connected AI agent:
   `remove_my_file(path)` — remove a file (confirm with the user first; stock Moodle web
   services cannot delete private files, so this reports that and the file has to be removed
   in the Moodle UI).
+- Quiz tools:
+  `quiz_info(quizid)` and `quiz_list_attempts(quizid)` inspect access and attempts.
+  `quiz_start_attempt(quizid)` starts a new attempt.
+  `quiz_get_attempt_access_information(quizid)`, `quiz_get_attempt_data(attemptid, page=0)`
+  and `quiz_get_attempt_summary(attemptid)` inspect and read a running attempt.
+  `quiz_get_answer_fields(attemptid, page=0)` extracts exact Moodle answer names and
+  choices from text, numeric, choice, multi-choice, dropdown, textarea, cloze,
+  CodeRunner and other HTML-form-based question types.
+  `quiz_save_attempt(quizid, attemptid, data)` saves answer fields without submitting.
+  `quiz_save_answers(quizid, attemptid, answers)` is the generic answer adapter for
+  text-based and choice-based question types.
+  `quiz_check_answer(attemptid, data)` checks/performs per-question grading with
+  `finishattempt=false`, so the overall attempt stays open.
+  `quiz_get_attempt_feedback(attemptid, page=0)` reads the current question feedback
+  while an attempt is running.
+  `quiz_get_attempt_review(attemptid, page=0)` reviews a finished attempt.
+  `quiz_finish_attempt(...)` and `quiz_submit_attempt(...)` submit for grading; both
+  call Moodle with `finishattempt=true` and require `confirm=true`.
+
+  For `quizid`, use the Moodle quiz instance id (the `instance` field from
+  `core_course_get_contents` / course listings), not the course-module `id` from the
+  `/mod/quiz/view.php?id=...` URL. Answer fields from `quiz_get_attempt_data` must be
+  passed to `quiz_save_attempt` with their exact Moodle field names.
 
 A typical workflow for the agent: `list_courses` → `list_course_sections` → `list_section_files`
 → (optionally `list_folder_files`) → `download_file`.
