@@ -42,6 +42,7 @@ from .settings import load_settings, save_settings
 from .tools import register_all_tools
 from .prompts import register_prompts
 from .tools.calendar import _CalendarIcsASGIWrapper
+from .updater import check_for_update, apply_update, restart_application, get_current_version
 
 class MCPServerThread(threading.Thread):
     def __init__(self, port: int, host: str, on_ready, on_error, on_stopped):
@@ -292,6 +293,7 @@ class App:
         self.root = root
         settings = load_settings()
         self.network_enabled = settings["network_enabled"]
+        self.auto_update_check = settings.get("auto_update_check", True)
         root.title("Moodle MCP Server")
         self.icon_photo = _set_window_icon(root)
         root.geometry("560x700")
@@ -388,6 +390,31 @@ class App:
         tk.Label(info_frame, text="Any MCP client (Claude Desktop, Cursor, etc.) can connect to the URL above.",
                  fg="#888", wraplength=520).pack(anchor="w", pady=(10, 0))
 
+        update_frame = ttk.LabelFrame(root, text="Updates (GitHub)")
+        update_frame.pack(fill="x", padx=12, pady=(0, 6))
+        self.update_status = tk.Label(
+            update_frame,
+            text=f"Version: {get_current_version()}",
+            anchor="w", fg="#555", wraplength=520, justify="left")
+        self.update_status.pack(fill="x", padx=8, pady=(6, 2))
+        update_btn_frame = tk.Frame(update_frame)
+        update_btn_frame.pack(fill="x", padx=8, pady=(0, 6))
+        self.check_update_btn = tk.Button(
+            update_btn_frame, text="Check for updates",
+            command=self._on_check_update)
+        self.check_update_btn.pack(side="left")
+        self.install_update_btn = tk.Button(
+            update_btn_frame, text="Update now",
+            command=self._on_install_update, state="disabled")
+        self.install_update_btn.pack(side="left", padx=(6, 0))
+        self.auto_update_var = tk.BooleanVar(value=self.auto_update_check)
+        tk.Checkbutton(
+            update_btn_frame, text="Check at startup",
+            variable=self.auto_update_var,
+            command=self._on_auto_update_change).pack(side="right")
+        self._pending_update = None
+        self._update_check_thread = None
+
         btn_frame = tk.Frame(root)
         btn_frame.pack(fill="x", padx=12, pady=(0, 12))
         self.start_btn = tk.Button(btn_frame, text="Start server", command=self._toggle_server, state="disabled")
@@ -442,6 +469,8 @@ class App:
         self._refresh_auth_ui()
         if saved_token:
             self.status.config(text="Checking saved wstoken …", fg="#0366d6")
+        if self.auto_update_check:
+            self.root.after(3000, self._on_check_update)
 
     def _log(self, msg: str):
         self.log_text.config(state="normal")
@@ -823,6 +852,7 @@ class App:
                 auto_start_server=self.auto_start_var.get(),
                 network_enabled=self.network_enabled,
                 port=int(self.port_var.get()),
+                auto_update_check=self.auto_update_var.get(),
             )
         except (OSError, ValueError) as exc:
             message = f"Could not save settings: {exc}"
@@ -912,6 +942,104 @@ class App:
         if self.server_thread is not None:
             self.restart_after_stop = True
             self._stop_server()
+
+    # -- Updater -----------------------------------------------------------
+
+    def _on_auto_update_change(self):
+        self.auto_update_check = self.auto_update_var.get()
+        self._save_app_settings()
+
+    def _on_check_update(self):
+        if self._update_check_thread and self._update_check_thread.is_alive():
+            return
+        self.check_update_btn.config(state="disabled")
+        self.update_status.config(
+            text="Checking GitHub for updates …", fg="#0366d6")
+        self._update_check_thread = threading.Thread(
+            target=self._check_update_worker, daemon=True)
+        self._update_check_thread.start()
+
+    def _check_update_worker(self):
+        result = check_for_update()
+        try:
+            self.root.after(0, lambda: self._check_update_done(result))
+        except tk.TclError:
+            pass
+
+    def _check_update_done(self, result):
+        self.check_update_btn.config(state="normal")
+        if result.get("error"):
+            self.update_status.config(
+                text=f"Update check failed: {result['error']}", fg="#c62828")
+            self._log(f"Update check failed: {result['error']}")
+            return
+        current = result.get("current_version", "?")
+        if result.get("update_available"):
+            latest = result.get("latest_version", "?")
+            self.update_status.config(
+                text=f"Update available: {latest} (current: {current})",
+                fg="#b25e09")
+            self.install_update_btn.config(state="normal")
+            self._pending_update = result
+            self._log(f"Update available from GitHub: {latest} (current: {current})")
+        else:
+            self.update_status.config(
+                text=f"Up to date — {current}", fg="#1a7f3b")
+            self.install_update_btn.config(state="disabled")
+            self._pending_update = None
+
+    def _on_install_update(self):
+        if not self._pending_update:
+            return
+        from tkinter import messagebox
+        latest = self._pending_update.get("latest_version", "?")
+        if not messagebox.askyesno(
+                "Install update",
+                f"Update MoodleMCP to {latest}?\n\n"
+                "The application will restart automatically."):
+            return
+        self.install_update_btn.config(state="disabled")
+        self.check_update_btn.config(state="disabled")
+        self.update_status.config(
+            text=f"Installing update {latest} …", fg="#0366d6")
+        self._log(f"Installing update {latest} from GitHub …")
+        if self.server_thread is not None:
+            self._stop_server()
+
+        def worker():
+            result = apply_update(self._pending_update)
+            try:
+                self.root.after(0, lambda: self._install_update_done(result))
+            except tk.TclError:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _install_update_done(self, result):
+        if result.get("error"):
+            self.update_status.config(
+                text=f"Update failed: {result['error']}", fg="#c62828")
+            self._log(f"Update failed: {result['error']}")
+            self.install_update_btn.config(state="normal")
+            self.check_update_btn.config(state="normal")
+            return
+        if result.get("restart_required"):
+            self.update_status.config(
+                text="Update installed — restarting …", fg="#1a7f3b")
+            self._log("Update installed. Restarting application …")
+            self.root.after(800, self._restart_app)
+        else:
+            # Frozen mode: apply_update exits the process via the helper
+            # script, so this line is only reached if the exit was aborted.
+            self.update_status.config(
+                text="Update started — the app will restart.", fg="#1a7f3b")
+
+    def _restart_app(self):
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
+        restart_application()
 
     def _server_stopped(self):
         self.server_thread = None

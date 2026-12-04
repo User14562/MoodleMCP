@@ -70,13 +70,16 @@ class AppSettingsTests(unittest.TestCase):
                 "auto_start_server": True,
                 "network_enabled": False,
                 "port": 8765,
+                "auto_update_check": True,
             })
             settings.save_settings(
-                auto_start_server=False, network_enabled=True, port=8775)
+                auto_start_server=False, network_enabled=True, port=8775,
+                auto_update_check=False)
             self.assertEqual(settings.load_settings(), {
                 "auto_start_server": False,
                 "network_enabled": True,
                 "port": 8775,
+                "auto_update_check": False,
             })
 
     def test_invalid_port_is_rejected(self):

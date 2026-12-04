@@ -21,6 +21,7 @@ from .book import _register_book_tools
 from .publication import _register_publication_tools
 from .search_index import _register_index_tools
 from .profile import _register_profile_tools
+from .updater import _register_updater_tools
 
 
 def register_all_tools(server) -> None:
@@ -39,3 +40,4 @@ def register_all_tools(server) -> None:
     _register_publication_tools(server)
     _register_index_tools(server)
     _register_profile_tools(server)
+    _register_updater_tools(server)

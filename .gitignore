@@ -10,6 +10,9 @@ __pycache__/
 .Python
 /Cache/
 /Config/
+
+# Generated at release-build time by .github/workflows/release.yml
+moodle_mcp/_version.py
 build/
 develop-eggs/
 dist/
@@ -39,6 +42,7 @@ pip-log.txt
 pip-delete-this-directory.txt
 
 # Unit test / coverage reports
+tests/
 htmlcov/
 .tox/
 .nox/

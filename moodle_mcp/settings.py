@@ -13,6 +13,7 @@ _DEFAULTS = {
     "auto_start_server": True,
     "network_enabled": False,
     "port": 8765,
+    "auto_update_check": True,
 }
 _VALID_PORTS = range(8765, 8776)
 
@@ -36,7 +37,7 @@ def load_settings() -> dict:
         return dict(_DEFAULTS)
 
     settings = dict(_DEFAULTS)
-    for key in ("auto_start_server", "network_enabled"):
+    for key in ("auto_start_server", "network_enabled", "auto_update_check"):
         if key in data:
             if isinstance(data[key], bool):
                 settings[key] = data[key]
@@ -53,7 +54,8 @@ def load_settings() -> dict:
     return settings
 
 
-def save_settings(*, auto_start_server: bool, network_enabled: bool, port: int) -> None:
+def save_settings(*, auto_start_server: bool, network_enabled: bool, port: int,
+                  auto_update_check: bool = True) -> None:
     """Atomically save the user's GUI preferences in Config/settings.json."""
     if not isinstance(auto_start_server, bool):
         raise ValueError("auto_start_server must be a boolean.")
@@ -61,6 +63,8 @@ def save_settings(*, auto_start_server: bool, network_enabled: bool, port: int) 
         raise ValueError("network_enabled must be a boolean.")
     if isinstance(port, bool) or not isinstance(port, int) or port not in _VALID_PORTS:
         raise ValueError("port must be between 8765 and 8775.")
+    if not isinstance(auto_update_check, bool):
+        raise ValueError("auto_update_check must be a boolean.")
 
     ensure_app_dirs()
     payload = {
@@ -68,6 +72,7 @@ def save_settings(*, auto_start_server: bool, network_enabled: bool, port: int) 
         "auto_start_server": auto_start_server,
         "network_enabled": network_enabled,
         "port": port,
+        "auto_update_check": auto_update_check,
     }
     descriptor, temporary_path = tempfile.mkstemp(
         prefix=".settings-", suffix=".tmp", dir=str(CONFIG_DIR))
