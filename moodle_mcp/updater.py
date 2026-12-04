@@ -31,6 +31,13 @@ import threading
 import zipfile
 from pathlib import Path
 
+if __package__ in (None, ""):
+    # Executed as a plain script (``python moodle_mcp/updater.py``): put the
+    # project root on sys.path and set the package context so the relative
+    # imports below resolve.  ``python -m moodle_mcp.updater`` skips this.
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    __package__ = "moodle_mcp"
+
 from .paths import APP_ROOT, CACHE_DIR, ensure_app_dirs
 from .state import _LOGGER
 
@@ -414,3 +421,9 @@ def restart_application() -> None:
         argv.append(str(Path(sys.executable).resolve()))
     _LOGGER.info("Restarting application: %s", argv)
     os.execv(python, argv)
+
+
+if __name__ == "__main__":
+    # ``python moodle_mcp/updater.py`` or ``python -m moodle_mcp.updater``:
+    # check GitHub for a newer release and print the result as JSON.
+    print(json.dumps(check_for_update(), indent=2, ensure_ascii=False))

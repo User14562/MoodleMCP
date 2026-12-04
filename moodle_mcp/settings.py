@@ -14,7 +14,9 @@ _DEFAULTS = {
     "network_enabled": False,
     "port": 8765,
     "auto_update_check": True,
+    "theme": "system",  # "system" | "light" | "dark"
 }
+_VALID_THEMES = ("system", "light", "dark")
 _VALID_PORTS = range(8765, 8776)
 
 
@@ -51,11 +53,18 @@ def load_settings() -> dict:
     elif "port" in data:
         _LOGGER.warning("Invalid port in %s; using %s.",
                         SETTINGS_FILE, _DEFAULTS["port"])
+
+    theme = data.get("theme", _DEFAULTS["theme"])
+    if theme in _VALID_THEMES:
+        settings["theme"] = theme
+    elif "theme" in data:
+        _LOGGER.warning("Invalid theme in %s; using %s.",
+                        SETTINGS_FILE, _DEFAULTS["theme"])
     return settings
 
 
 def save_settings(*, auto_start_server: bool, network_enabled: bool, port: int,
-                  auto_update_check: bool = True) -> None:
+                  auto_update_check: bool = True, theme: str = "system") -> None:
     """Atomically save the user's GUI preferences in Config/settings.json."""
     if not isinstance(auto_start_server, bool):
         raise ValueError("auto_start_server must be a boolean.")
@@ -65,6 +74,8 @@ def save_settings(*, auto_start_server: bool, network_enabled: bool, port: int,
         raise ValueError("port must be between 8765 and 8775.")
     if not isinstance(auto_update_check, bool):
         raise ValueError("auto_update_check must be a boolean.")
+    if theme not in _VALID_THEMES:
+        raise ValueError("theme must be one of 'system', 'light', 'dark'.")
 
     ensure_app_dirs()
     payload = {
@@ -73,6 +84,7 @@ def save_settings(*, auto_start_server: bool, network_enabled: bool, port: int,
         "network_enabled": network_enabled,
         "port": port,
         "auto_update_check": auto_update_check,
+        "theme": theme,
     }
     descriptor, temporary_path = tempfile.mkstemp(
         prefix=".settings-", suffix=".tmp", dir=str(CONFIG_DIR))

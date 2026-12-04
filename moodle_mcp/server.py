@@ -43,6 +43,24 @@ from .tools import register_all_tools
 from .prompts import register_prompts
 from .tools.calendar import _CalendarIcsASGIWrapper
 from .updater import check_for_update, apply_update, restart_application, get_current_version
+from .ui_theme import (
+    Button,
+    Checkbutton,
+    CollapsibleCard,
+    Combobox,
+    Entry,
+    Frame,
+    Label,
+    LabelFrame,
+    Palette,
+    ScrolledText,
+    Separator,
+    THEME_PREFS,
+    apply_theme,
+    bs,
+    create_root,
+    pad,
+)
 
 class MCPServerThread(threading.Thread):
     def __init__(self, port: int, host: str, on_ready, on_error, on_stopped):
@@ -289,166 +307,33 @@ def _set_window_icon(root: tk.Tk):
 
 
 class App:
-    def __init__(self, root: tk.Tk):
+    def __init__(self, root: tk.Tk, style=None):
         self.root = root
+        self.style = style
+        self.palette = Palette(style)
+        self._status_kind = "muted"
+        self._update_status_kind = "muted"
+        self._muted_labels = []
+        if style is not None:
+            try:
+                style.on_theme_change(self._on_theme_change, call_now=False)
+            except Exception:
+                pass
         settings = load_settings()
+        self._settings = settings
         self.network_enabled = settings["network_enabled"]
         self.auto_update_check = settings.get("auto_update_check", True)
+        self.theme_pref = settings.get("theme", "system")
         root.title("Moodle MCP Server")
         self.icon_photo = _set_window_icon(root)
-        root.geometry("560x700")
-        root.minsize(480, 620)
 
-        self.cookie_group = ttk.LabelFrame(
-            root, text="Moodle session key (setup only)")
-        self.cookie_group.pack(fill="x", padx=12, pady=(12, 0))
-        tk.Label(
-            self.cookie_group,
-            text="Paste only the session key:",
-            anchor="w").pack(fill="x", padx=8, pady=(6, 2))
-        self.cookie_var = tk.StringVar()
-        cookie_frame = tk.Frame(self.cookie_group)
-        cookie_frame.pack(fill="x", padx=8)
-        self.cookie_entry = tk.Entry(
-            cookie_frame, textvariable=self.cookie_var, show="*",
-            font=("TkDefaultFont", 10))
-        self.cookie_entry.pack(side="left", fill="x", expand=True)
-        self.paste_cookie_btn = tk.Button(
-            cookie_frame,
-            text="Paste from clipboard",
-            command=self._paste_cookie)
-        self.paste_cookie_btn.pack(side="left", padx=6)
-
-        sign_in_frame = tk.Frame(self.cookie_group)
-        sign_in_frame.pack(fill="x", padx=8, pady=(4, 0))
-        self.browser_login_btn = tk.Button(
-            sign_in_frame,
-            text="Sign in with Microsoft (automatic)",
-            command=self._start_browser_login)
-        self.browser_login_btn.pack(side="left")
-        tk.Label(
-            self.cookie_group,
-            text="Browser sign-in imports the session automatically; you can also "
-                 "paste the key above. The cookie is used once to fetch the QR code — "
-                 "afterwards all tools run via the wstoken and this group is disabled.",
-            anchor="w",
-            fg="#666",
-            wraplength=510,
-            justify="left").pack(fill="x", padx=8, pady=(4, 6))
-
-        tk.Label(
-            root,
-            text="Web-service token (wstoken) — created automatically from the profile QR code:",
-            anchor="w",
-            wraplength=530,
-            justify="left").pack(fill="x", padx=12, pady=(8, 2))
-        token_frame = tk.Frame(root)
-        token_frame.pack(fill="x", padx=12)
-        self.forget_token_btn = tk.Button(
-            token_frame, text="Remove", command=self._forget_token)
-        self.forget_token_btn.pack(side="left")
-        self.token_status = tk.Label(
-            root, text="wstoken: none stored", anchor="w", fg="#555",
-            wraplength=530, justify="left")
-        self.token_status.pack(fill="x", padx=12, pady=(2, 0))
-        tk.Label(
-            root,
-            text="With the session key, the QR code embedded in /user/profile.php "
-                 "(#qrcode data-URI image) is fetched, decoded and redeemed via "
-                 "tool_mobile_get_tokens_for_qr_login — the key was created from this PC's IP, so it matches. "
-                 "QR keys are single-use and expire after a few minutes; the wstoken "
-                 "itself stays valid until revoked and is encrypted in Config/; its "
-                 "encryption key is held by the operating system. "
-                 "Once the wstoken is verified, all tools use Moodle's REST web services "
-                 "and the server starts automatically.",
-            anchor="w",
-            fg="#666",
-            wraplength=530,
-            justify="left").pack(fill="x", padx=12, pady=(2, 0))
-        self.status = tk.Label(root, text="No credentials set.", anchor="w", fg="#555")
-        self.status.pack(fill="x", padx=12, pady=(6, 0))
-
-        info_frame = tk.Frame(root)
-        info_frame.pack(fill="both", expand=True, padx=12, pady=12)
-        self.logged_in_label = tk.Label(
-            info_frame,
-            text="Logged in as:  —",
-            wraplength=520,
-            justify="left")
-        self.logged_in_label.pack(anchor="w")
-        endpoint_frame = tk.Frame(info_frame)
-        endpoint_frame.pack(fill="x", pady=(4, 0))
-        self.url_label = tk.Label(
-            endpoint_frame, text="MCP endpoint:  —", fg="#0366d6", anchor="w")
-        self.url_label.pack(side="left", fill="x", expand=True)
-        self.copy_endpoint_btn = tk.Button(
-            endpoint_frame,
-            text="Copy endpoint",
-            command=self._copy_endpoint,
-            state="disabled")
-        self.copy_endpoint_btn.pack(side="right", padx=(6, 0))
-        tk.Label(info_frame, text="Any MCP client (Claude Desktop, Cursor, etc.) can connect to the URL above.",
-                 fg="#888", wraplength=520).pack(anchor="w", pady=(10, 0))
-
-        update_frame = ttk.LabelFrame(root, text="Updates (GitHub)")
-        update_frame.pack(fill="x", padx=12, pady=(0, 6))
-        self.update_status = tk.Label(
-            update_frame,
-            text=f"Version: {get_current_version()}",
-            anchor="w", fg="#555", wraplength=520, justify="left")
-        self.update_status.pack(fill="x", padx=8, pady=(6, 2))
-        update_btn_frame = tk.Frame(update_frame)
-        update_btn_frame.pack(fill="x", padx=8, pady=(0, 6))
-        self.check_update_btn = tk.Button(
-            update_btn_frame, text="Check for updates",
-            command=self._on_check_update)
-        self.check_update_btn.pack(side="left")
-        self.install_update_btn = tk.Button(
-            update_btn_frame, text="Update now",
-            command=self._on_install_update, state="disabled")
-        self.install_update_btn.pack(side="left", padx=(6, 0))
-        self.auto_update_var = tk.BooleanVar(value=self.auto_update_check)
-        tk.Checkbutton(
-            update_btn_frame, text="Check at startup",
-            variable=self.auto_update_var,
-            command=self._on_auto_update_change).pack(side="right")
-        self._pending_update = None
-        self._update_check_thread = None
-
-        btn_frame = tk.Frame(root)
-        btn_frame.pack(fill="x", padx=12, pady=(0, 12))
-        self.start_btn = tk.Button(btn_frame, text="Start server", command=self._toggle_server, state="disabled")
-        self.start_btn.pack(side="left")
-        self.auto_start_var = tk.BooleanVar(
-            value=settings["auto_start_server"])
-        tk.Checkbutton(
-            btn_frame,
-            text="Auto start server",
-            variable=self.auto_start_var,
-            command=self._on_auto_start_change).pack(side="left", padx=(12, 0))
-        self.network_btn = tk.Button(
-            btn_frame,
-            text=("Disable network access" if self.network_enabled
-                  else "Enable network access"),
-            command=self._toggle_network_access)
-        self.network_btn.pack(side="right")
-        port_frame = tk.Frame(btn_frame)
-        port_frame.pack(side="right", padx=(0, 8))
-        tk.Label(port_frame, text="Port:").pack(side="left", padx=(0, 4))
-        self.port_var = tk.StringVar(value=str(settings["port"]))
-        self.port_dropdown = ttk.Combobox(
-            port_frame,
-            textvariable=self.port_var,
-            values=tuple(str(port) for port in range(8765, 8776)),
-            state="readonly",
-            width=6)
-        self.port_dropdown.pack(side="left")
-        self.port_dropdown.bind(
-            "<<ComboboxSelected>>", self._on_app_settings_change)
-
-        self.log_text = tk.Text(root, height=8, font=("TkFixedFont", 9), state="disabled", wrap="word")
-        self.log_text.pack(fill="both", expand=False, padx=12, pady=(0, 12))
-        self._access_log_sequence = 0
+        self._build_header()
+        self._build_signin_card()
+        self._build_token_card()
+        self._build_server_card()
+        self._build_update_card()
+        self._build_footer()
+        self._build_log_card()
 
         self.cookie_var.trace_add("write", lambda *_: self._on_cookie_change())
         self.server_thread = None
@@ -468,9 +353,212 @@ class App:
             self.root.after(700, self._check_saved_token)
         self._refresh_auth_ui()
         if saved_token:
-            self.status.config(text="Checking saved wstoken …", fg="#0366d6")
+            self._set_status("Checking saved wstoken …", "accent")
         if self.auto_update_check:
             self.root.after(3000, self._on_check_update)
+
+    # -- UI construction ---------------------------------------------------
+
+    def _muted(self, master, text: str, **kwargs) -> Label:
+        """A secondary-colored hint label; recolored on theme change."""
+        label = Label(master, text=text, anchor="w", justify="left",
+                      wraplength=540, foreground=self.palette.muted, **kwargs)
+        self._muted_labels.append(label)
+        return label
+
+    def _build_header(self):
+        header = Frame(self.root, **pad((12, 10, 12, 4)))
+        header.pack(fill="x")
+        if self.icon_photo is not None:
+            Label(header, image=self.icon_photo).pack(side="left", padx=(0, 8))
+        Label(header, text="Moodle MCP Server",
+              font=("TkDefaultFont", 13, "bold")).pack(side="left")
+        self.status = Label(header, text="● No credentials set.", anchor="w")
+        self.status.pack(side="left", padx=(12, 0))
+        theme_box = Frame(header, **pad(0))
+        theme_box.pack(side="right")
+        Label(theme_box, text="Theme:").pack(side="left", padx=(0, 4))
+        self.theme_var = tk.StringVar(value=self.theme_pref.capitalize())
+        self.theme_picker = Combobox(
+            theme_box, textvariable=self.theme_var,
+            values=tuple(p.capitalize() for p in THEME_PREFS),
+            state="readonly", width=8)
+        self.theme_picker.pack(side="left")
+        self.theme_picker.bind("<<ComboboxSelected>>", self._on_theme_pref_change)
+
+    def _build_signin_card(self):
+        self.cookie_group = CollapsibleCard(
+            self.root, text="Sign in (Moodle session key)",
+            **pad((10, 4, 10, 10)))
+        self.cookie_group.pack(fill="x", padx=12, pady=(0, 8))
+        body = self.cookie_group.body
+
+        Label(body, text="Paste only the session key:", anchor="w").pack(fill="x")
+        self.cookie_var = tk.StringVar()
+        cookie_frame = Frame(body, **pad(0))
+        cookie_frame.pack(fill="x", pady=(2, 0))
+        self.cookie_entry = Entry(
+            cookie_frame, textvariable=self.cookie_var, show="*",
+            font=("TkDefaultFont", 10))
+        self.cookie_entry.pack(side="left", fill="x", expand=True)
+        self.paste_cookie_btn = Button(
+            cookie_frame, text="Paste from clipboard", command=self._paste_cookie)
+        self.paste_cookie_btn.pack(side="left", padx=(6, 0))
+
+        sign_in_frame = Frame(body, **pad(0))
+        sign_in_frame.pack(fill="x", pady=(6, 0))
+        self.browser_login_btn = Button(
+            sign_in_frame, text="Sign in with Microsoft (automatic)",
+            command=self._start_browser_login)
+        self.browser_login_btn.pack(side="left")
+        self._muted(
+            body,
+            "Browser sign-in imports the session automatically; you can also "
+            "paste the key above. The cookie is used once to fetch the QR code — "
+            "afterwards all tools run via the wstoken and this card is disabled "
+            "and collapsed.").pack(fill="x", pady=(6, 0))
+
+    def _build_token_card(self):
+        card = LabelFrame(self.root, text="Web-service token (wstoken)", **pad(10))
+        card.pack(fill="x", padx=12, pady=(0, 8))
+        row = Frame(card, **pad(0))
+        row.pack(fill="x")
+        self.token_status = Label(
+            row, text="wstoken: none stored", anchor="w", wraplength=440)
+        self.token_status.pack(side="left", fill="x", expand=True)
+        self.forget_token_btn = Button(
+            row, text="Remove", command=self._forget_token)
+        self.forget_token_btn.pack(side="right", padx=(6, 0))
+        self._muted(
+            card,
+            "Created automatically from the profile QR code: with the session "
+            "key, the QR code embedded in /user/profile.php (#qrcode data-URI "
+            "image) is fetched, decoded and redeemed via "
+            "tool_mobile_get_tokens_for_qr_login — the key was created from "
+            "this PC's IP, so it matches. QR keys are single-use and expire "
+            "after a few minutes; the wstoken itself stays valid until revoked "
+            "and is encrypted in Config/; its encryption key is held by the "
+            "operating system. Once the wstoken is verified, all tools use "
+            "Moodle's REST web services and the server starts automatically."
+            ).pack(fill="x", pady=(6, 0))
+
+    def _build_server_card(self):
+        card = LabelFrame(self.root, text="Server", **pad(10))
+        card.pack(fill="x", padx=12, pady=(0, 8))
+        self.logged_in_label = Label(card, text="Logged in as:  —", anchor="w")
+        self.logged_in_label.pack(fill="x")
+        endpoint_frame = Frame(card, **pad(0))
+        endpoint_frame.pack(fill="x", pady=(4, 0))
+        self.url_label = Label(endpoint_frame, text="MCP endpoint:  —",
+                               anchor="w", foreground=self.palette.accent)
+        self.url_label.pack(side="left", fill="x", expand=True)
+        self.copy_endpoint_btn = Button(
+            endpoint_frame, text="Copy endpoint", command=self._copy_endpoint,
+            state="disabled")
+        self.copy_endpoint_btn.pack(side="right", padx=(6, 0))
+        self._muted(card, "Any MCP client (Claude Desktop, Cursor, etc.) can "
+                          "connect to the URL above.").pack(fill="x", pady=(6, 0))
+
+    def _build_update_card(self):
+        card = LabelFrame(self.root, text="Updates (GitHub)", **pad(10))
+        card.pack(fill="x", padx=12, pady=(0, 8))
+        self.update_status = Label(
+            card, text=f"Version: {get_current_version()}", anchor="w",
+            foreground=self.palette.muted, wraplength=540, justify="left")
+        self.update_status.pack(fill="x")
+        row = Frame(card, **pad(0))
+        row.pack(fill="x", pady=(6, 0))
+        self.check_update_btn = Button(
+            row, text="Check for updates", command=self._on_check_update)
+        self.check_update_btn.pack(side="left")
+        self.install_update_btn = Button(
+            row, text="Update now", command=self._on_install_update,
+            state="disabled")
+        self.install_update_btn.pack(side="left", padx=(6, 0))
+        self.auto_update_var = tk.BooleanVar(value=self.auto_update_check)
+        Checkbutton(row, text="Check at startup", variable=self.auto_update_var,
+                    command=self._on_auto_update_change).pack(side="right")
+        self._pending_update = None
+        self._update_check_thread = None
+
+    def _build_footer(self):
+        Separator(self.root).pack(fill="x", padx=12, pady=(0, 8))
+        btn_frame = Frame(self.root, **pad((12, 0, 12, 8)))
+        btn_frame.pack(fill="x")
+        self.start_btn = Button(btn_frame, text="Start server",
+                                command=self._toggle_server, state="disabled",
+                                **bs("success"))
+        self.start_btn.pack(side="left")
+        self.auto_start_var = tk.BooleanVar(
+            value=self._settings["auto_start_server"])
+        Checkbutton(btn_frame, text="Auto start server",
+                    variable=self.auto_start_var,
+                    command=self._on_auto_start_change).pack(
+            side="left", padx=(12, 0))
+        self.network_btn = Button(
+            btn_frame,
+            text=("Disable network access" if self.network_enabled
+                  else "Enable network access"),
+            command=self._toggle_network_access, **bs("outline-warning"))
+        self.network_btn.pack(side="right")
+        port_frame = Frame(btn_frame, **pad(0))
+        port_frame.pack(side="right", padx=(0, 8))
+        Label(port_frame, text="Port:").pack(side="left", padx=(0, 4))
+        self.port_var = tk.StringVar(value=str(self._settings["port"]))
+        self.port_dropdown = Combobox(
+            port_frame, textvariable=self.port_var,
+            values=tuple(str(port) for port in range(8765, 8776)),
+            state="readonly", width=6)
+        self.port_dropdown.pack(side="left")
+        self.port_dropdown.bind(
+            "<<ComboboxSelected>>", self._on_app_settings_change)
+
+    def _build_log_card(self):
+        card = LabelFrame(self.root, text="Log", **pad((10, 4, 10, 10)))
+        card.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        if ScrolledText is not None:
+            scroller = ScrolledText(card, height=8, wrap="word", auto_hide=True,
+                                    bootstyle="round", font=("TkFixedFont", 9))
+            scroller.pack(fill="both", expand=True)
+            self.log_text = scroller.text
+        else:
+            box = Frame(card, **pad(0))
+            box.pack(fill="both", expand=True)
+            self.log_text = tk.Text(box, height=8, font=("TkFixedFont", 9),
+                                    wrap="word", state="disabled")
+            scrollbar = ttk.Scrollbar(box, command=self.log_text.yview)
+            self.log_text.config(yscrollcommand=scrollbar.set)
+            self.log_text.pack(side="left", fill="both", expand=True)
+            scrollbar.pack(side="right", fill="y")
+        self.log_text.config(state="disabled")
+        self._access_log_sequence = 0
+
+    # -- theming -----------------------------------------------------------
+
+    def _set_status(self, text: str, kind: str = "muted"):
+        """Status pill in the header; kind: accent/ok/warn/err/muted."""
+        self._status_kind = kind
+        self.status.config(text="● " + text, foreground=self.palette.get(kind))
+
+    def _set_update_status(self, text: str, kind: str = "muted"):
+        self._update_status_kind = kind
+        self.update_status.config(text=text, foreground=self.palette.get(kind))
+
+    def _on_theme_change(self, *_args):
+        self.palette.refresh()
+        self.status.config(foreground=self.palette.get(self._status_kind))
+        self.update_status.config(
+            foreground=self.palette.get(self._update_status_kind))
+        self.url_label.config(foreground=self.palette.accent)
+        for label in self._muted_labels:
+            label.config(foreground=self.palette.muted)
+
+    def _on_theme_pref_change(self, *_args):
+        pref = self.theme_var.get().lower()
+        if pref in THEME_PREFS:
+            self.theme_pref = pref
+            apply_theme(self.style, pref)
+            self._save_app_settings()
 
     def _log(self, msg: str):
         self.log_text.config(state="normal")
@@ -519,7 +607,11 @@ class App:
                 state="normal" if State.token_user else "disabled")
 
     def _set_cookie_group_state(self, state: str):
-        """Enable/disable the whole session-cookie group (entry, paste, browser sign-in)."""
+        """Enable/disable the session-cookie card body (entry, paste, sign-in).
+
+        Only the body is walked so the collapse toggle in the card header
+        stays usable.
+        """
         def walk(widget):
             for child in widget.winfo_children():
                 try:
@@ -527,7 +619,7 @@ class App:
                 except tk.TclError:
                     pass
                 walk(child)
-        walk(self.cookie_group)
+        walk(self.cookie_group.body)
         if (state == "normal" and self.browser_login_thread
                 and self.browser_login_thread.is_alive()):
             self.browser_login_btn.config(state="disabled")
@@ -535,8 +627,7 @@ class App:
     def _refresh_auth_ui(self):
         creds = self._credentials()
         if creds:
-            self.status.config(
-                text="Signed in via " + " + ".join(creds), fg="#1a7f3b")
+            self._set_status("Signed in via " + " + ".join(creds), "ok")
             names = []
             if State.token_user:
                 names.append(State.token_user)
@@ -544,14 +635,16 @@ class App:
                 names.append(State.logged_in_user)
             self.logged_in_label.config(text="Logged in as: " + " / ".join(names))
         else:
-            self.status.config(text="No valid credentials set.", fg="#555")
+            self._set_status("No valid credentials set.", "muted")
             self.logged_in_label.config(text="Logged in as: —")
         self.token_status.config(text=self._token_status_text())
         # Once the wstoken is verified, the session key is no longer needed:
-        # gray out the whole group instead of hiding it.
+        # gray out the card and collapse it (progressive disclosure).
         if self.server_thread is None:
-            self._set_cookie_group_state(
-                "disabled" if State.wstoken and State.token_user else "normal")
+            key_unneeded = bool(State.wstoken and State.token_user)
+            self._set_cookie_group_state("disabled" if key_unneeded else "normal")
+            if key_unneeded:
+                self.cookie_group.set_collapsed(True)
 
         # "Remove" is only usable while a wstoken is stored and the server
         # is not running; otherwise it is grayed out.
@@ -567,11 +660,9 @@ class App:
         if self.token_login_thread and self.token_login_thread.is_alive():
             return
         if not State.cookie:
-            self.status.config(
-                text="Fetching the profile QR code needs the Moodle session key first.",
-                fg="#c62828")
+            self._set_status("Fetching the profile QR code needs the Moodle session key first.", "err")
             return
-        self.status.config(text="Fetching QR code from the profile page …", fg="#0366d6")
+        self._set_status("Fetching QR code from the profile page …", "accent")
         self._log("Profile-QR sign-in started.")
         self.token_login_thread = threading.Thread(
             target=self._token_login_worker, args=(redeem_profile_qr_login,),
@@ -605,8 +696,7 @@ class App:
                 self.cookie_var.set("")
             self._refresh_auth_ui()
             if error:
-                self.status.config(
-                    text="QR sign-in failed: " + error, fg="#c62828")
+                self._set_status("QR sign-in failed: " + error, "err")
                 self._log("QR sign-in failed: " + error)
             else:
                 self._log("Web-service token valid — " + self._token_status_text())
@@ -621,7 +711,7 @@ class App:
         """Validate the wstoken loaded from the local config file at startup."""
         if not State.wstoken:
             return
-        self.status.config(text="Checking saved wstoken …", fg="#0366d6")
+        self._set_status("Checking saved wstoken …", "accent")
 
         def worker():
             try:
@@ -657,10 +747,7 @@ class App:
             return
         self.browser_login_cancel = threading.Event()
         self.browser_login_btn.config(state="disabled")
-        self.status.config(
-            text="Complete Microsoft sign-in in the temporary browser window.",
-            fg="#0366d6",
-        )
+        self._set_status("Complete Microsoft sign-in in the temporary browser window.", "accent")
         self._log("Starting temporary browser for Moodle Microsoft sign-in.")
         self.browser_login_thread = threading.Thread(
             target=self._browser_login_worker,
@@ -747,14 +834,14 @@ class App:
             # The field holds only the bare key (without 'MoodleSession=').
             self.cookie_var.set(cookie.partition("=")[2] or cookie)
         if error:
-            self.status.config(text=error, fg="#c62828")
+            self._set_status(error, "err")
             self._log(error)
             return
         if cookie:
             self._log("Microsoft sign-in succeeded; imported the Moodle session cookie.")
         else:
             message = "Browser sign-in ended without an authenticated Moodle session."
-            self.status.config(text=message, fg="#c62828")
+            self._set_status(message, "err")
             self._log(message)
 
     def _on_cookie_change(self, *_):
@@ -766,9 +853,9 @@ class App:
             self.cookie_check_after_id = None
         if not State.cookie:
             if not State.token_user:
-                self.status.config(text="No credentials set.", fg="#555")
+                self._set_status("No credentials set.", "muted")
             return
-        self.status.config(text="Checking Moodle session cookie …", fg="#0366d6")
+        self._set_status("Checking Moodle session cookie …", "accent")
         self.cookie_check_after_id = self.root.after(700, self._check_cookie)
 
     def _check_cookie(self):
@@ -776,10 +863,10 @@ class App:
         self.cookie_check_after_id = None
         if not State.cookie:
             if not State.token_user:
-                self.status.config(text="No credentials set.", fg="#555")
+                self._set_status("No credentials set.", "muted")
             return
         checked_cookie = State.cookie
-        self.status.config(text="Checking cookie …", fg="#0366d6")
+        self._set_status("Checking cookie …", "accent")
 
         def worker():
             try:
@@ -816,7 +903,7 @@ class App:
                 error = str(e)
                 self.root.after(0, lambda: (
                     self._refresh_auth_ui(),
-                    self.status.config(text="Cookie not valid: " + error, fg="#c62828"),
+                    self._set_status("Cookie not valid: " + error, "err"),
                     self._log("Cookie check failed: " + error)))
             except Exception as e:  # noqa: BLE001
                 if State.cookie != checked_cookie:
@@ -825,7 +912,7 @@ class App:
                 error = str(e)
                 self.root.after(0, lambda: (
                     self._refresh_auth_ui(),
-                    self.status.config(text=f"Check error: {error}", fg="#c62828"),
+                    self._set_status(f"Check error: {error}", "err"),
                     self._log(f"Cookie check error: {error}")))
 
         threading.Thread(target=worker, daemon=True).start()
@@ -853,10 +940,11 @@ class App:
                 network_enabled=self.network_enabled,
                 port=int(self.port_var.get()),
                 auto_update_check=self.auto_update_var.get(),
+                theme=self.theme_pref,
             )
         except (OSError, ValueError) as exc:
             message = f"Could not save settings: {exc}"
-            self.status.config(text=message, fg="#c62828")
+            self._set_status(message, "err")
             self._log(message)
 
     def _maybe_auto_start_server(self):
@@ -890,7 +978,7 @@ class App:
                 self._log(
                     f"Server is up. Endpoint: "
                     f"http://{display_host}:{port_}/mcp"),
-                self.status.config(text="Running.", fg="#1a7f3b")))
+                self._set_status("Running.", "ok")))
 
         def on_error(msg):
             self.root.after(0, lambda: (
@@ -917,10 +1005,10 @@ class App:
             self.root.clipboard_clear()
             self.root.clipboard_append(self.endpoint_url)
         except tk.TclError as e:
-            self.status.config(text=f"Could not copy endpoint: {e}", fg="#c62828")
+            self._set_status(f"Could not copy endpoint: {e}", "err")
             self._log(f"Could not copy endpoint: {e}")
             return
-        self.status.config(text="MCP endpoint copied to clipboard.", fg="#1a7f3b")
+        self._set_status("MCP endpoint copied to clipboard.", "ok")
 
     def _lan_endpoint_ip(self):
         try:
@@ -953,8 +1041,7 @@ class App:
         if self._update_check_thread and self._update_check_thread.is_alive():
             return
         self.check_update_btn.config(state="disabled")
-        self.update_status.config(
-            text="Checking GitHub for updates …", fg="#0366d6")
+        self._set_update_status("Checking GitHub for updates …", "accent")
         self._update_check_thread = threading.Thread(
             target=self._check_update_worker, daemon=True)
         self._update_check_thread.start()
@@ -969,22 +1056,18 @@ class App:
     def _check_update_done(self, result):
         self.check_update_btn.config(state="normal")
         if result.get("error"):
-            self.update_status.config(
-                text=f"Update check failed: {result['error']}", fg="#c62828")
+            self._set_update_status(f"Update check failed: {result['error']}", "err")
             self._log(f"Update check failed: {result['error']}")
             return
         current = result.get("current_version", "?")
         if result.get("update_available"):
             latest = result.get("latest_version", "?")
-            self.update_status.config(
-                text=f"Update available: {latest} (current: {current})",
-                fg="#b25e09")
+            self._set_update_status(f"Update available: {latest} (current: {current})", "warn")
             self.install_update_btn.config(state="normal")
             self._pending_update = result
             self._log(f"Update available from GitHub: {latest} (current: {current})")
         else:
-            self.update_status.config(
-                text=f"Up to date — {current}", fg="#1a7f3b")
+            self._set_update_status(f"Up to date — {current}", "ok")
             self.install_update_btn.config(state="disabled")
             self._pending_update = None
 
@@ -1000,8 +1083,7 @@ class App:
             return
         self.install_update_btn.config(state="disabled")
         self.check_update_btn.config(state="disabled")
-        self.update_status.config(
-            text=f"Installing update {latest} …", fg="#0366d6")
+        self._set_update_status(f"Installing update {latest} …", "accent")
         self._log(f"Installing update {latest} from GitHub …")
         if self.server_thread is not None:
             self._stop_server()
@@ -1017,22 +1099,19 @@ class App:
 
     def _install_update_done(self, result):
         if result.get("error"):
-            self.update_status.config(
-                text=f"Update failed: {result['error']}", fg="#c62828")
+            self._set_update_status(f"Update failed: {result['error']}", "err")
             self._log(f"Update failed: {result['error']}")
             self.install_update_btn.config(state="normal")
             self.check_update_btn.config(state="normal")
             return
         if result.get("restart_required"):
-            self.update_status.config(
-                text="Update installed — restarting …", fg="#1a7f3b")
+            self._set_update_status("Update installed — restarting …", "ok")
             self._log("Update installed. Restarting application …")
             self.root.after(800, self._restart_app)
         else:
             # Frozen mode: apply_update exits the process via the helper
             # script, so this line is only reached if the exit was aborted.
-            self.update_status.config(
-                text="Update started — the app will restart.", fg="#1a7f3b")
+            self._set_update_status("Update started — the app will restart.", "ok")
 
     def _restart_app(self):
         try:
@@ -1050,7 +1129,7 @@ class App:
         self.url_label.config(text="MCP endpoint:  —")
         self.endpoint_url = ""
         self.copy_endpoint_btn.config(state="disabled")
-        self.status.config(text="Stopped.", fg="#888")
+        self._set_status("Stopped.", "muted")
         if self.restart_after_stop:
             self.restart_after_stop = False
             self.root.after(100, self._start_server)
@@ -1065,7 +1144,7 @@ class App:
         self.url_label.config(text="MCP endpoint:  —")
         self.endpoint_url = ""
         self.copy_endpoint_btn.config(state="disabled")
-        self.status.config(text="Failed to start server.", fg="#c62828")
+        self._set_status("Failed to start server.", "err")
 
     def _stop_server(self):
         if self.server_thread is not None:
@@ -1083,7 +1162,7 @@ class App:
 
 def main():
     _set_app_user_model_id()  # taskbar: bind the button to this app, not pythonw.exe
-    root = tk.Tk()
+    root, style = create_root(load_settings().get("theme", "system"))
     try:
         ensure_app_dirs()
     except OSError as exc:
@@ -1096,7 +1175,7 @@ def main():
         root.destroy()
         return
     try:
-        app = App(root)
+        app = App(root, style)
     except OSError as exc:
         from tkinter import messagebox
         root.withdraw()

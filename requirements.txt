@@ -5,6 +5,10 @@
 #       python3-tk on Debian/Ubuntu (or the python3-tk equivalent) - it is not
 #       pip-installable.
 
+# Modern theming layer for the Tkinter GUI (light/dark themes, styled widgets).
+# The app falls back to plain tkinter when this is missing.
+ttkbootstrap==2.2.7
+
 # Official MCP (Model Context Protocol) Python SDK - provides MCPServer and the
 # Streamable HTTP transport used by the server.
 mcp==2.3.0

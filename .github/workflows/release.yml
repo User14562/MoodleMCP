@@ -32,6 +32,7 @@ jobs:
           --add-data "icons;icons"
           --add-data "${{ github.workspace }}\Cache\playwright-browsers;playwright-browsers"
           --collect-all playwright --collect-all zxingcpp --collect-all keyring
+          --collect-all ttkbootstrap
           moodle_mcp_server.py
       - uses: actions/upload-artifact@v4
         with:
