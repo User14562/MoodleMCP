@@ -67,7 +67,7 @@ the token stays valid.
     `pip install zxing-cpp numpy`), Pillow normalizes the image to RGB first, and OpenCV
     (`opencv-python-headless`, color/gray/alpha-composited/upscale/Otsu/inverted +
     `detectAndDecodeMulti`) plus optional `pyzbar` serve as fallbacks; on failure the raw image is
-    saved to the temp dir, mode `0600`, for manual inspection, and
+    saved under `Cache/`, mode `0600`, for manual inspection, and
     `redeem_profile_qr_login()` redeems the decoded `moodlemobile://…?qrlogin=…&userid=…` link via
     `exchange_qr_login()` (AJAX function first, launch.php fallback). Because that key was created
     by this PC's own profile request, redeeming from the same PC always satisfies the IP binding. The decoded link's host is checked against the
@@ -75,9 +75,11 @@ the token stays valid.
   - **Verify** re-checks the stored token via `core_webservice_get_site_info` and shows user,
     userid, site name and the number of available web-service functions (`_apply_ws_site_info()`).
   - **Remove** deletes the stored token (`_clear_saved_wstoken()`).
-- The returned `wstoken` is stored in a local config file (`~/.moodle_mcp_wstoken.json`, mode `0600`
-  where the platform supports it) because it is a password equivalent. It is loaded again on startup
-  and validated once via `core_webservice_get_site_info`; it is never logged or displayed.
+- The returned `wstoken` is stored encrypted in `Config/wstoken.json` because it is a password
+  equivalent. AES-256-GCM protects the file; the random encryption key is kept in the OS credential
+  store (Windows Credential Manager, macOS Keychain, or Linux Secret Service/KWallet). It is loaded
+  again on startup and validated once via `core_webservice_get_site_info`; it is never logged or
+  displayed. Legacy home-directory token files are migrated on startup.
 - `moodle_ws(wsfunction, **kwargs)` then performs all REST calls against
   `/webservice/rest/server.php` with `wstoken`, `wsfunction` and `moodlewsrestformat=json` —
   no `MoodleSession` cookie is sent on these requests.
@@ -262,13 +264,11 @@ Microsoft sign-in normally, and Moodle remains responsible for issuing the sessi
   `moodlemobile://` redirect — the token is only read from the `Location` header).
 - State-changing operations require Moodle-issued keys and normal Moodle permissions.
 - The session key is parsed and sent internally.
-- The wstoken is stored only in the local config file `~/.moodle_mcp_wstoken.json` (mode `0600`
-  where supported), ENCRYPTED AT REST with a key derived from this device's MAC address
-  (SHA-256 over the normalized MAC; AES-256-GCM via the optional `cryptography` package,
-  stdlib SHA-256-CTR + HMAC-SHA-256 fallback otherwise — see `moodle_mcp/crypto.py`).
-  The file is therefore unreadable on any other machine; legacy plaintext stores are still
-  read and re-encrypted on the next save. The token is never logged, displayed, or sent to
-  non-Moodle hosts.
+- The wstoken ciphertext is stored in `Config/wstoken.json`; its random AES-256-GCM key is stored
+  separately in the operating system's credential store. There is no plaintext or weak-crypto
+  fallback: if a supported secure credential store is unavailable, the token is not persisted.
+  Legacy plaintext and device-MAC-encrypted files are read for migration and rewritten using the
+  OS-protected key. The token is never logged, displayed, or sent to non-Moodle hosts.
 - HTTP 401, login redirects, missing keys, `invalidkey`/`invalidtoken`, unexpected redirects, and
   Moodle permission errors are surfaced to the caller.
 

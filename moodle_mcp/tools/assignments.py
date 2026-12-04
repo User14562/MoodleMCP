@@ -18,6 +18,7 @@ from ..core import (
     build_link_html,
     link_html_filename,
 )
+from ..paths import CACHE_DIR, ensure_app_dirs
 from ..state import _MY_FILES_MAX_UPLOAD_BYTES
 
 
@@ -75,6 +76,7 @@ def _register_assignment_tools(server) -> None:
             submit_for_grading: when true, submits the draft for grading after saving.
 
         Existing submitted files are preserved unless replace_existing is true."""
+        tmp_dir = None
         try:
             module_id = _positive_integer(module_id, "module_id")
             if bool(file_path) == bool(url):
@@ -86,8 +88,11 @@ def _register_assignment_tools(server) -> None:
                 from ..core import validate_http_url
                 link_url = validate_http_url(url, "url")
                 html = build_link_html(link_url, title=link_url)
-                tmp_dir = tempfile.mkdtemp(prefix="moodle-link-")
-                local_path = os.path.join(tmp_dir, link_html_filename(link_url))
+                ensure_app_dirs()
+                tmp_dir = tempfile.TemporaryDirectory(
+                    prefix="moodle-link-", dir=str(CACHE_DIR))
+                local_path = os.path.join(
+                    tmp_dir.name, link_html_filename(link_url))
                 with open(local_path, "w", encoding="utf-8") as handle:
                     handle.write(html)
             else:
@@ -112,4 +117,7 @@ def _register_assignment_tools(server) -> None:
             return json.dumps(result, ensure_ascii=False)
         except Exception as e:  # noqa: BLE001
             return json.dumps({"error": str(e)}, ensure_ascii=False)
+        finally:
+            if tmp_dir is not None:
+                tmp_dir.cleanup()
 

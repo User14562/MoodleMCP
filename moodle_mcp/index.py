@@ -1,6 +1,6 @@
 """Fast local semantic index over the text of Moodle course files.
 
-The index lives in a single SQLite file (``~/.moodle_mcp_index.sqlite3``) and
+The index lives in ``Cache/index.sqlite3`` and
 stores, per course file, its extracted text split into chunks plus a hashed
 bag-of-words/bigram embedding per chunk (float32). Queries are answered with a
 blend of cosine similarity (semantic-ish, works without any external model or
@@ -21,7 +21,7 @@ import threading
 import time
 from array import array
 
-from .paths import INDEX_DB
+from .paths import INDEX_DB, ensure_app_dirs
 from .state import _LOGGER, _SEARCH_MAX_COURSES
 
 _EMB_DIM = 1024
@@ -36,6 +36,7 @@ _LOCK = threading.Lock()
 
 
 def _connect() -> sqlite3.Connection:
+    ensure_app_dirs()
     conn = sqlite3.connect(str(INDEX_DB), check_same_thread=False)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute(

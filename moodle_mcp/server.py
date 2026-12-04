@@ -37,7 +37,8 @@ from .core import (
     _same_origin_url,
     _ws_user_context_id,
 )
-from .paths import ICONS_DIR
+from .paths import ICONS_DIR, ensure_app_dirs
+from .settings import load_settings, save_settings
 from .tools import register_all_tools
 from .prompts import register_prompts
 from .tools.calendar import _CalendarIcsASGIWrapper
@@ -289,6 +290,8 @@ def _set_window_icon(root: tk.Tk):
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
+        settings = load_settings()
+        self.network_enabled = settings["network_enabled"]
         root.title("Moodle MCP Server")
         self.icon_photo = _set_window_icon(root)
         root.geometry("560x700")
@@ -352,7 +355,8 @@ class App:
                  "(#qrcode data-URI image) is fetched, decoded and redeemed via "
                  "tool_mobile_get_tokens_for_qr_login — the key was created from this PC's IP, so it matches. "
                  "QR keys are single-use and expire after a few minutes; the wstoken "
-                 "itself stays valid until revoked and is stored in a local config file. "
+                 "itself stays valid until revoked and is encrypted in Config/; its "
+                 "encryption key is held by the operating system. "
                  "Once the wstoken is verified, all tools use Moodle's REST web services "
                  "and the server starts automatically.",
             anchor="w",
@@ -388,7 +392,8 @@ class App:
         btn_frame.pack(fill="x", padx=12, pady=(0, 12))
         self.start_btn = tk.Button(btn_frame, text="Start server", command=self._toggle_server, state="disabled")
         self.start_btn.pack(side="left")
-        self.auto_start_var = tk.BooleanVar(value=True)
+        self.auto_start_var = tk.BooleanVar(
+            value=settings["auto_start_server"])
         tk.Checkbutton(
             btn_frame,
             text="Auto start server",
@@ -396,13 +401,14 @@ class App:
             command=self._on_auto_start_change).pack(side="left", padx=(12, 0))
         self.network_btn = tk.Button(
             btn_frame,
-            text="Enable network access",
+            text=("Disable network access" if self.network_enabled
+                  else "Enable network access"),
             command=self._toggle_network_access)
         self.network_btn.pack(side="right")
         port_frame = tk.Frame(btn_frame)
         port_frame.pack(side="right", padx=(0, 8))
         tk.Label(port_frame, text="Port:").pack(side="left", padx=(0, 4))
-        self.port_var = tk.StringVar(value="8765")
+        self.port_var = tk.StringVar(value=str(settings["port"]))
         self.port_dropdown = ttk.Combobox(
             port_frame,
             textvariable=self.port_var,
@@ -410,6 +416,8 @@ class App:
             state="readonly",
             width=6)
         self.port_dropdown.pack(side="left")
+        self.port_dropdown.bind(
+            "<<ComboboxSelected>>", self._on_app_settings_change)
 
         self.log_text = tk.Text(root, height=8, font=("TkFixedFont", 9), state="disabled", wrap="word")
         self.log_text.pack(fill="both", expand=False, padx=12, pady=(0, 12))
@@ -419,7 +427,6 @@ class App:
         self.server_thread = None
         self.uvicorn_server = None
         self.endpoint_url = ""
-        self.network_enabled = False
         self.restart_after_stop = False
         self.cookie_check_after_id = None
         self.browser_login_thread = None
@@ -804,7 +811,23 @@ class App:
             self._start_profile_qr_login()
 
     def _on_auto_start_change(self):
+        self._save_app_settings()
         self._maybe_auto_start_server()
+
+    def _on_app_settings_change(self, *_):
+        self._save_app_settings()
+
+    def _save_app_settings(self):
+        try:
+            save_settings(
+                auto_start_server=self.auto_start_var.get(),
+                network_enabled=self.network_enabled,
+                port=int(self.port_var.get()),
+            )
+        except (OSError, ValueError) as exc:
+            message = f"Could not save settings: {exc}"
+            self.status.config(text=message, fg="#c62828")
+            self._log(message)
 
     def _maybe_auto_start_server(self):
         if (
@@ -885,6 +908,7 @@ class App:
             self.network_btn.config(text="Enable network access")
             self._log("Network access disabled; the MCP server will use localhost.")
 
+        self._save_app_settings()
         if self.server_thread is not None:
             self.restart_after_stop = True
             self._stop_server()
@@ -932,7 +956,28 @@ class App:
 def main():
     _set_app_user_model_id()  # taskbar: bind the button to this app, not pythonw.exe
     root = tk.Tk()
-    app = App(root)
+    try:
+        ensure_app_dirs()
+    except OSError as exc:
+        from tkinter import messagebox
+        root.withdraw()
+        messagebox.showerror(
+            "Moodle MCP Server",
+            f"Cannot create Cache and Config folders in the application directory:\n{exc}",
+        )
+        root.destroy()
+        return
+    try:
+        app = App(root)
+    except OSError as exc:
+        from tkinter import messagebox
+        root.withdraw()
+        messagebox.showerror(
+            "Moodle MCP Server",
+            f"Cannot read or save settings in Config/:\n{exc}",
+        )
+        root.destroy()
+        return
     root.protocol("WM_DELETE_WINDOW", app._on_close)
     root.mainloop()
 

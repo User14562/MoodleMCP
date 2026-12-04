@@ -47,7 +47,14 @@ from .state import (
     _ICAL_IMPORT_BATCH,
     _CALENDAR_ICS_CACHE,
     _CALENDAR_ICS_MIN_AGE,
-    _TOKEN_STORE_NAME,
+)
+from .paths import (
+    CACHE_DIR,
+    CONFIG_DIR,
+    LEGACY_TOKEN_STORE,
+    TOKEN_STORE,
+    TESSERACT_BIN,
+    ensure_app_dirs,
 )
 
 def _normalize_cookie(raw: str) -> str:
@@ -167,7 +174,8 @@ _OCR_HELP = (
     "This file has no text layer (scanned image), so OCR is needed. Two backends "
     "are supported, no system installer required for the second one: "
     "(1) the Tesseract engine — install 'Tesseract OCR' (UB Mannheim installer on "
-    "Windows) so tesseract.exe is on PATH or in a standard install folder, with "
+    "Windows) so tesseract.exe is on PATH or in a standard install folder (or place "
+    "a portable copy in Cache/bin), with "
     "'pip install pytesseract'; or (2) pure-Python EasyOCR — 'pip install easyocr "
     "torch' (CPU-only torch: pip install torch --index-url "
     "https://download.pytorch.org/whl/cpu), its models download automatically on "
@@ -179,14 +187,13 @@ _easyocr_reader = None
 
 
 def _tesseract_executable() -> str | None:
-    """Find a tesseract executable: PATH, common Windows install folders, or
-    ~/.moodle_mcp/bin/tesseract.exe (a portable copy placed there works too)."""
+    """Find Tesseract on PATH, in standard install folders, or Cache/bin."""
     import shutil
     found = shutil.which("tesseract")
     if found:
         return found
     candidates = ["/usr/bin/tesseract", "/usr/local/bin/tesseract",
-                  os.path.expanduser("~/.moodle_mcp/bin/tesseract.exe")]
+                  str(TESSERACT_BIN)]
     if sys.platform == "win32":
         for root in (os.environ.get("ProgramFiles"),
                      os.environ.get("ProgramFiles(x86)"),
@@ -231,8 +238,11 @@ def _easyocr_reader():
     with _ocr_lock:
         if _easyocr_reader is None:
             import easyocr
+            ensure_app_dirs()
             _LOGGER.info("Loading EasyOCR models (de+en, CPU) — first run downloads them.")
-            _easyocr_reader = easyocr.Reader(["de", "en"], gpu=False, verbose=False)
+            _easyocr_reader = easyocr.Reader(
+                ["de", "en"], gpu=False, verbose=False,
+                model_storage_directory=str(CACHE_DIR / "easyocr"))
         return _easyocr_reader
 
 
@@ -426,58 +436,107 @@ def extract_file_text(content: bytes, filename: str) -> str:
 
 
 def _token_store_path() -> str:
-    """Local config file that stores the wstoken (a password equivalent)."""
-    return os.path.join(os.path.expanduser("~"), _TOKEN_STORE_NAME)
+    """The encrypted wstoken file in the application Config directory."""
+    return str(TOKEN_STORE)
 
 
 def _save_wstoken(token: str) -> None:
-    """Persist the wstoken encrypted with this device's MAC address (at rest).
-
-    The file is mode 0600 where supported; the token itself is never stored in
-    plaintext anymore (see moodle_mcp/crypto.py)."""
+    """Persist the encrypted wstoken, with its key protected by the OS."""
     from .crypto import seal_token_store
-    path = _token_store_path()
+
+    ensure_app_dirs()
+    descriptor, temporary_path = tempfile.mkstemp(
+        prefix=".wstoken-", suffix=".tmp", dir=str(CONFIG_DIR))
     try:
-        with open(path, "w", encoding="utf-8") as handle:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             json.dump(seal_token_store(token, State.base_url), handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_path, _token_store_path())
         try:
-            os.chmod(path, 0o600)
+            os.chmod(_token_store_path(), 0o600)
         except OSError:
             pass
-        _LOGGER.info("wstoken stored encrypted (bound to this device's MAC address).")
-    except OSError as exc:
-        _LOGGER.warning("Could not persist the wstoken locally: %s", exc)
+        _LOGGER.info(
+            "wstoken stored encrypted; its key is protected by the OS credential store.")
+    except Exception:
+        try:
+            os.unlink(temporary_path)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def _load_saved_wstoken() -> str:
-    """Load the saved wstoken, decrypting it with this device's MAC address.
+    """Load and, where possible, migrate legacy token files to Config/."""
+    from .crypto import (
+        TokenDecryptionError,
+        TokenEncryptionError,
+        open_token_store,
+    )
 
-    Legacy plaintext stores are still read (and re-encrypted on the next save).
-    When the file was encrypted on a different device the MAC check fails: the
-    token is treated as absent and a warning is logged — it is never exposed."""
-    from .crypto import TokenDecryptionError, open_token_store
-    try:
-        with open(_token_store_path(), "r", encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (OSError, ValueError):
-        return ""
-    try:
-        token, base = open_token_store(data)
-    except TokenDecryptionError as exc:
-        _LOGGER.warning(
-            "Stored wstoken is not readable on this device: %s "
-            "(the file is encrypted with another device's MAC address).", exc)
-        return ""
-    if base:
-        State.base_url = base.rstrip("/")
-    return token
+    ensure_app_dirs()
+    candidates = (TOKEN_STORE, LEGACY_TOKEN_STORE)
+    for path in candidates:
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as exc:
+            _LOGGER.warning("Could not read saved wstoken from %s: %s", path, exc)
+            continue
+        try:
+            token, base = open_token_store(data)
+        except (TokenDecryptionError, TokenEncryptionError) as exc:
+            _LOGGER.warning("Saved wstoken in %s could not be decrypted: %s", path, exc)
+            continue
+        if not token:
+            continue
+        is_current_format = (
+            path == TOKEN_STORE and isinstance(data, dict) and data.get("v") == 3)
+        if (base and not is_current_format
+                and base.rstrip("/") != State.base_url.rstrip("/")):
+            _LOGGER.warning(
+                "Saved wstoken in %s targets a different Moodle site; not loading it.",
+                path)
+            continue
+        if base:
+            State.base_url = base.rstrip("/")
+
+        if not is_current_format:
+            try:
+                _save_wstoken(token)
+            except (OSError, TokenDecryptionError, TokenEncryptionError) as exc:
+                _LOGGER.warning(
+                    "Could not migrate the saved wstoken to Config/: %s", exc)
+                return ""
+            else:
+                if path == LEGACY_TOKEN_STORE:
+                    try:
+                        path.unlink()
+                    except OSError as exc:
+                        _LOGGER.warning(
+                            "Migrated the wstoken but could not remove old file %s: %s",
+                            path, exc)
+        return token
+    return ""
 
 
 def _clear_saved_wstoken() -> None:
+    from .crypto import TokenEncryptionError, clear_token_encryption_key
+
+    for path in (TOKEN_STORE, LEGACY_TOKEN_STORE):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            _LOGGER.warning("Could not remove saved wstoken file %s: %s", path, exc)
     try:
-        os.remove(_token_store_path())
-    except OSError:
-        pass
+        clear_token_encryption_key()
+    except TokenEncryptionError as exc:
+        _LOGGER.warning("%s", exc)
 
 
 def parse_qr_login(value: str) -> dict:
@@ -894,7 +953,8 @@ def decode_qr_image(base64_png: str) -> str:
             "(pip install zxing-cpp numpy) or opencv-python-headless as a fallback."
         )
 
-    debug_path = os.path.join(tempfile.gettempdir(), "moodle_profile_qr_debug.png")
+    ensure_app_dirs()
+    debug_path = str(CACHE_DIR / "moodle_profile_qr_debug.png")
     try:
         with open(debug_path, "wb") as handle:
             handle.write(raw)
@@ -1884,6 +1944,7 @@ def convert_to_pdf(content: bytes, filename: str, out_dir: str) -> dict:
     Returns {"path": ..., "bytes": ..., "converted": bool, "source": filename}."""
     extension = os.path.splitext(filename.lower())[1]
     os.makedirs(out_dir, exist_ok=True)
+    ensure_app_dirs()
     stem = os.path.splitext(os.path.basename(filename))[0] or "document"
     safe_stem = re.sub(r"[^A-Za-z0-9._-]", "_", stem)
     target = os.path.join(out_dir, safe_stem + ".pdf")
@@ -1904,7 +1965,7 @@ def convert_to_pdf(content: bytes, filename: str, out_dir: str) -> dict:
     if soffice is None and sys.platform == "win32" and extension == ".docx":
         try:
             import docx2pdf  # type: ignore
-            with tempfile.TemporaryDirectory() as tmp:
+            with tempfile.TemporaryDirectory(dir=str(CACHE_DIR)) as tmp:
                 src = os.path.join(tmp, "in.docx")
                 with open(src, "wb") as handle:
                     handle.write(content)
@@ -1920,7 +1981,7 @@ def convert_to_pdf(content: bytes, filename: str, out_dir: str) -> dict:
             "'pip install docx2pdf'. The text of the file can still be read "
             "directly with read_file_text.")
     import subprocess
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(dir=str(CACHE_DIR)) as tmp:
         src = os.path.join(tmp, "in" + extension)
         with open(src, "wb") as handle:
             handle.write(content)

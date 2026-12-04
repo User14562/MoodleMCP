@@ -50,7 +50,7 @@ no manual copying. The wstoken is obtained only via the QR code:
 - The section shows the token status: **Verify** re-checks it via `core_webservice_get_site_info`
   and displays user, userid, site name and the number of available web-service functions;
   **Remove** deletes the stored token.
-- The resulting `wstoken` is stored in `~/.moodle_mcp_wstoken.json` (mode `0600`) and reused on
+- The resulting `wstoken` is stored encrypted in `Config/wstoken.json` and reused on
   every start — no re-login until the token is revoked (or the password changes; then fetch the QR
   once more). When a wstoken is set, the tools use Moodle's REST web services
   (`/webservice/rest/server.php`) with the token instead of the session cookie.
@@ -66,6 +66,13 @@ http://127.0.0.1:8765/mcp
 ```
 
 Any MCP client can now connect to that URL. Click **Stop server** (or close the window) to shut it down.
+
+On first start, MoodleMCP creates `Cache/` and `Config/` beside the source project
+or executable. Both folders are excluded from Git. The local search index, OCR models,
+and temporary application files go in `Cache/`; settings and the encrypted token go in
+`Config/`. The selected port, network-access toggle, and auto-start toggle are saved
+automatically. Existing local token and index data are migrated where possible. The
+token's AES key is kept in the operating system's credential store.
 
 ### MCP tools
 
@@ -113,7 +120,7 @@ the connected AI agent:
   searched too — fast via the local index when it is filled, otherwise up to `max_files` files
   are downloaded and scanned directly.
 - `build_index(course_id=None, max_files=400, force=False)` — build/update the local semantic
-  index (`~/.moodle_mcp_index.sqlite3`) of all course file texts (chunked, hashed embeddings +
+  index (`Cache/index.sqlite3`) of all course file texts (chunked, hashed embeddings +
   BM25; incremental, unchanged files are skipped). `index_status()` — counts and per-course
   coverage. `semantic_search(query, course_id=None, top_k=10, min_score=0.05)` — meaning-based
   search over the index (embedding cosine + BM25 blend, no external API needed).
@@ -222,8 +229,9 @@ The same guidance is also part of the server-level `instructions` sent to the cl
 ## Notes
 
 - The session cookie is stored in memory only and is never written to disk. The wstoken (QR login)
-  is a password equivalent: it is stored only in `~/.moodle_mcp_wstoken.json` with mode `0600`, is
-  never logged or displayed, and can be removed with the **Forget** button.
+  is a password equivalent: its AES-256-GCM ciphertext is stored in `Config/wstoken.json`, while
+  the encryption key is stored in the OS credential manager. It is never logged or displayed and
+  can be removed with the **Forget** button.
 - If a tool returns `{"error": ...}` with a 'Not authenticated' / HTTP 401 message, the cookie has
   expired — paste a fresh one into the window. With wstoken sign-in, an `invalidtoken` error means
   the token was revoked (or the password changed) — sign in via the QR code once more.

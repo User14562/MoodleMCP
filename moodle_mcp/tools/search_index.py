@@ -25,7 +25,7 @@ def _register_index_tools(server) -> None:
         Downloads the files of your courses (text is extracted from PDF, DOCX,
         PPTX, XLSX, ODT, HTML, TXT, images via OCR, …), splits the text into
         chunks and stores hashed embeddings + full text in a local SQLite index
-        (~/.moodle_mcp_index.sqlite3). The index is what makes search() with
+        (Cache/index.sqlite3). The index is what makes search() with
         include_file_content and semantic_search() fast.
 
         Repeated runs are incremental: unchanged files are skipped.

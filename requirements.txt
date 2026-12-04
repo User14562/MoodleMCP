@@ -32,7 +32,7 @@ pymupdf==1.27.2.3
 # Scanned PDFs (no text layer) are OCR'd too, at 300 dpi via pymupdf above.
 # Backend chain: the Tesseract engine when installed (UB Mannheim installer on
 # Windows; the code also checks the standard install folders and
-# ~/.moodle_mcp/bin/tesseract.exe), otherwise pure-Python EasyOCR — no system
+# Cache/bin/tesseract.exe), otherwise pure-Python EasyOCR — no system
 # dependency, models download automatically on first use:
 #   easyocr==1.7.2
 #   torch + torchvision (CPU-only: pip install torch torchvision --index-url
@@ -53,10 +53,12 @@ zxing-cpp==3.2.0.post1
 numpy==2.4.6
 # opencv-python-headless==5.1.0.95   # optional fallback decoder
 
-# Optional: AES-256-GCM for encrypting the stored wstoken at rest (bound to the
-# device MAC address). Without it a stdlib SHA-256-CTR + HMAC fallback is used,
-# so the token store stays encrypted either way.
+# AES-256-GCM encryption for the stored wstoken.
 cryptography==44.0.1
+
+# Stores the encryption key in the operating system's credential manager /
+# keychain (Windows Credential Manager, macOS Keychain, or Linux Secret Service).
+keyring==25.7.0
 
 # System dependency (not pip-installable): LibreOffice (soffice) is used by
 # convert_file_to_pdf to turn DOCX/ODT/PPTX/XLSX/HTML/TXT into PDF.

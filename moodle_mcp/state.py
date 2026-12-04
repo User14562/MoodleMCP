@@ -208,6 +208,4 @@ class RepeatSpec(TypedDict):
 # stays valid until it is explicitly revoked (or the Moodle password changes).
 # ---------------------------------------------------------------------------
 
-_TOKEN_STORE_NAME = ".moodle_mcp_wstoken.json"
-
 

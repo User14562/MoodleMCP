@@ -21,14 +21,14 @@ jobs:
       - name: Install Chromium
         run: python -m playwright install chromium
         env:
-          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/playwright-browsers
+          PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}\Cache\playwright-browsers
       - name: Build Windows executable
         run: >-
           pyinstaller --noconfirm --clean --onefile --windowed
           --name MoodleMCP --icon icons/favicon.ico
           --add-data "icons;icons"
-          --add-data "${{ runner.temp }}/playwright-browsers;playwright-browsers"
-          --collect-all playwright --collect-all zxingcpp
+          --add-data "${{ github.workspace }}\Cache\playwright-browsers;playwright-browsers"
+          --collect-all playwright --collect-all zxingcpp --collect-all keyring
           moodle_mcp_server.py
       - uses: actions/upload-artifact@v4
         with:
