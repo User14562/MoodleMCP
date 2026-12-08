@@ -66,8 +66,8 @@ jobs:
           --collect-all playwright --collect-all zxingcpp --collect-all keyring
           --collect-all ttkbootstrap
           moodle_mcp_server.py
-          - name: Package macOS app
-            run: ditto -c -k --sequesterRsrc --keepParent dist/MoodleMCP.app dist/MoodleMCP-macos.zip
+      - name: Package macOS app
+        run: ditto -c -k --sequesterRsrc --keepParent dist/MoodleMCP.app dist/MoodleMCP-macos.zip
       - uses: actions/upload-artifact@v4
         with:
           name: macos
