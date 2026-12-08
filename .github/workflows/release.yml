@@ -66,10 +66,12 @@ jobs:
           --collect-all playwright --collect-all zxingcpp --collect-all keyring
           --collect-all ttkbootstrap
           moodle_mcp_server.py
+          - name: Package macOS app
+            run: ditto -c -k --sequesterRsrc --keepParent dist/MoodleMCP.app dist/MoodleMCP-macos.zip
       - uses: actions/upload-artifact@v4
         with:
           name: macos
-          path: dist/MoodleMCP
+          path: dist/MoodleMCP-macos.zip
 
   linux:
     runs-on: ubuntu-latest
@@ -99,10 +101,12 @@ jobs:
           --collect-all playwright --collect-all zxingcpp --collect-all keyring
           --collect-all ttkbootstrap
           moodle_mcp_server.py
+      - name: Rename Linux binary for release
+        run: mv dist/MoodleMCP dist/MoodleMCP-linux
       - uses: actions/upload-artifact@v4
         with:
           name: linux
-          path: dist/MoodleMCP
+          path: dist/MoodleMCP-linux
 
   release:
     needs: [windows, macos, linux]
@@ -112,9 +116,13 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
-      - name: Rename Linux binary to avoid name collision
-        run: mv release-assets/MoodleMCP release-assets/MoodleMCP-linux
+      - name: Verify release assets
+        run: |
+          ls -l release-assets
+          test -f release-assets/MoodleMCP.exe
+          test -f release-assets/MoodleMCP-macos.zip
+          test -f release-assets/MoodleMCP-linux
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" release-assets/MoodleMCP.exe release-assets/MoodleMCP release-assets/MoodleMCP-linux --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" release-assets/MoodleMCP.exe release-assets/MoodleMCP-macos.zip release-assets/MoodleMCP-linux --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
