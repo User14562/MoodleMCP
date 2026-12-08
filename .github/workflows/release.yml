@@ -55,12 +55,14 @@ jobs:
         run: python -m playwright install chromium
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/Cache/playwright-browsers
+      - name: Archive Chromium for macOS bundle
+        run: tar -czf Cache/playwright-browsers-macos.tar.gz -C Cache playwright-browsers
       - name: Build macOS executable
         run: >-
           pyinstaller --noconfirm --clean --onefile --windowed
           --name MoodleMCP --icon icons/favicon.ico
           --add-data "icons:icons"
-          --add-data "${{ github.workspace }}/Cache/playwright-browsers:playwright-browsers"
+          --add-data "${{ github.workspace }}/Cache/playwright-browsers-macos.tar.gz:playwright-browsers-macos.tar.gz"
           --collect-all playwright --collect-all zxingcpp --collect-all keyring
           --collect-all ttkbootstrap
           moodle_mcp_server.py
