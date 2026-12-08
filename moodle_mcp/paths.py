@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+import tarfile
 from pathlib import Path
 
 _BUNDLE_DIR = (
@@ -36,11 +37,30 @@ LEGACY_INDEX_DB: Path = Path.home() / ".moodle_mcp_index.sqlite3"
 LEGACY_TESSERACT_BIN: Path = (
     Path.home() / ".moodle_mcp" / "bin" / "tesseract.exe")
 
-if _BUNDLE_DIR:
-    os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(
-        RESOURCE_ROOT / "playwright-browsers")
-else:
-    os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PLAYWRIGHT_BROWSERS_DIR)
+
+def _prepare_playwright_browsers() -> Path:
+    """Set up the bundled Playwright browser, preserving macOS app bundles.
+
+    PyInstaller's macOS signing pass cannot sign Playwright's nested Chromium
+    app bundle when its contents are collected as individual binaries. The
+    macOS release therefore embeds a tar archive as data and extracts it next
+    to the executable on first run, where the original symlinks and bundle
+    layout are preserved.
+    """
+    if _BUNDLE_DIR and sys.platform == "darwin":
+        archive = RESOURCE_ROOT / "playwright-browsers-macos.tar.gz"
+        if archive.is_file() and not PLAYWRIGHT_BROWSERS_DIR.is_dir():
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(archive, "r:gz") as browser_archive:
+                browser_archive.extractall(CACHE_DIR)
+        return PLAYWRIGHT_BROWSERS_DIR
+
+    if _BUNDLE_DIR:
+        return RESOURCE_ROOT / "playwright-browsers"
+    return PLAYWRIGHT_BROWSERS_DIR
+
+
+os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(_prepare_playwright_browsers())
 
 
 def ensure_app_dirs() -> None:
