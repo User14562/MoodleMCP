@@ -1,4 +1,5 @@
-"""Automatic updater — checks GitHub for newer releases and applies them.
+"""Automatic updater — checks GitHub for newer releases, downloads them into
+``Cache/update/`` and applies them.
 
 Two run modes are supported:
 
@@ -7,13 +8,15 @@ Two run modes are supported:
   ``git reset --hard origin/main``.  When no ``.git`` directory exists
   (zip download), the source archive is downloaded from GitHub and the
   files are copied over the current installation.
-* **Frozen** (PyInstaller executable): only implemented for Windows — the
-  latest release asset ``MoodleMCP.exe`` is downloaded from the GitHub
-  release and swapped in via a temporary batch script (Windows cannot
-  overwrite a running EXE directly) that waits for the process to exit,
-  replaces the binary and restarts it.  Frozen macOS/Linux builds cannot
-  self-update; :func:`apply_update` returns a ``manual_update_required``
-  error with the release page URL instead.
+* **Frozen** (PyInstaller executable): the matching release asset
+  (``MoodleMCP.exe`` / ``MoodleMCP-macos.dmg`` / ``MoodleMCP-linux``) is
+  downloaded into ``Cache/update/`` — automatically at startup when an
+  update is found (:func:`download_update`), at the latest when installing.
+  Installing then creates a platform helper file in ``Cache/update/``: a
+  ``.bat`` on Windows and a ``.sh`` on Linux that wait for the running
+  process to exit, swap the binary in and restart it (a running executable
+  cannot be overwritten in place); on macOS the downloaded ``.dmg`` is
+  opened and the user installs it manually.
 
 The current version is read from ``moodle_mcp._version.__version__`` when
 that file exists (the release workflow generates it at build time); in a
@@ -40,7 +43,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     __package__ = "moodle_mcp"
 
-from .paths import APP_ROOT, CACHE_DIR, ensure_app_dirs
+from .paths import APP_ROOT, CACHE_DIR, UPDATE_DIR, ensure_app_dirs
 from .state import _LOGGER
 
 GITHUB_REPO = "User14562/MoodleMCP"
@@ -160,6 +163,18 @@ def _find_release_asset(release: dict, name: str) -> dict | None:
     return None
 
 
+def _downloaded_asset_path(asset_name: str, size: int = 0) -> Path | None:
+    """Path of an already downloaded update asset in Cache/update/, when the
+    file exists and (if the size is known) matches the expected size."""
+    candidate = UPDATE_DIR / asset_name
+    try:
+        if candidate.is_file() and (not size or candidate.stat().st_size == size):
+            return candidate
+    except OSError:
+        return None
+    return None
+
+
 def check_for_update() -> dict:
     """Check GitHub for a newer release.
 
@@ -188,13 +203,102 @@ def check_for_update() -> dict:
     result["release_url"] = str(release.get("html_url", ""))
     result["release_notes"] = str(release.get("body", "") or "")
 
-    asset = _find_release_asset(release, _release_asset_name())
+    asset_name = _release_asset_name()
+    asset = _find_release_asset(release, asset_name)
+    asset_size = int(asset.get("size") or 0) if asset else 0
+    result["asset_name"] = asset_name
+    result["asset_size"] = asset_size
     if asset:
         result["download_url"] = str(asset.get("browser_download_url", ""))
+    downloaded = _downloaded_asset_path(asset_name, asset_size) if asset else None
+    result["downloaded"] = downloaded is not None
+    result["downloaded_path"] = str(downloaded) if downloaded else ""
 
     if is_newer_version(latest_tag, result["current_version"]):
         result["update_available"] = True
     return result
+
+
+# ---------------------------------------------------------------------------
+# Update download (into Cache/update/)
+# ---------------------------------------------------------------------------
+
+def download_update(info: dict | None = None) -> dict:
+    """Download the latest release asset into ``Cache/update/`` (frozen mode).
+
+    Idempotent: an already downloaded file with a matching size is kept and
+    reported as ``already_downloaded``.  Source checkouts need no download
+    (they update via git/zip at install time).  ``info`` is the dict from
+    :func:`check_for_update`; when omitted a fresh check is performed.
+    """
+    if info is None:
+        info = check_for_update()
+    out: dict = {
+        "mode": info.get("mode", "frozen" if getattr(sys, "frozen", False) else "source"),
+        "current_version": info.get("current_version", ""),
+        "latest_version": info.get("latest_version", ""),
+        "release_url": info.get("release_url", ""),
+        "update_available": bool(info.get("update_available")),
+    }
+    if info.get("error"):
+        out["error"] = info["error"]
+        return out
+    if not out["update_available"]:
+        out["status"] = "up_to_date"
+        return out
+    if out["mode"] != "frozen":
+        out["status"] = "no_download_needed"
+        out["note"] = "Source checkout — the update is applied via git/zip at install time."
+        return out
+
+    asset_name = info.get("asset_name") or _release_asset_name()
+    asset_size = int(info.get("asset_size") or 0)
+    url = info.get("download_url", "")
+    out["asset_name"] = asset_name
+    if not url:
+        out["error"] = f"No downloadable release asset ({asset_name}) found."
+        return out
+
+    existing = _downloaded_asset_path(asset_name, asset_size)
+    if existing is not None:
+        out.update(status="already_downloaded", path=str(existing),
+                   size=existing.stat().st_size)
+        return out
+
+    import requests
+
+    ensure_app_dirs()
+    UPDATE_DIR.mkdir(parents=True, exist_ok=True)
+    target = UPDATE_DIR / asset_name
+    part = UPDATE_DIR / (asset_name + ".part")
+    try:
+        response = requests.get(
+            url,
+            headers={"User-Agent": _USER_AGENT},
+            timeout=_DOWNLOAD_TIMEOUT,
+            stream=True,
+        )
+        response.raise_for_status()
+        with part.open("wb") as handle:
+            for chunk in response.iter_content(chunk_size=1 << 20):
+                if chunk:
+                    handle.write(chunk)
+        downloaded_size = part.stat().st_size
+        if asset_size and downloaded_size != asset_size:
+            raise RuntimeError(
+                f"Downloaded {downloaded_size} bytes, expected {asset_size}.")
+        os.replace(part, target)
+    except Exception as exc:  # noqa: BLE001
+        try:
+            part.unlink(missing_ok=True)
+        except OSError:
+            pass
+        out["error"] = f"Could not download the update: {exc}"
+        return out
+    _LOGGER.info("Update asset %s downloaded to %s (%d bytes)",
+                 asset_name, target, downloaded_size)
+    out.update(status="downloaded", path=str(target), size=downloaded_size)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -220,22 +324,31 @@ def apply_update(info: dict | None = None) -> dict:
 
     mode = info.get("mode", "frozen" if getattr(sys, "frozen", False) else "source")
     if mode == "frozen":
-        if sys.platform != "win32":
-            # In-place self-update is only implemented for the Windows EXE
-            # (the helper-script swap relies on cmd.exe). On macOS/Linux the
-            # user must install the new release manually.
-            release_url = info.get("release_url", "")
+        prepared = prepare_install(info)
+        if prepared.get("error"):
+            return {"error": prepared["error"]}
+        action = prepared.get("action")
+        if action == "open_dmg":
+            # macOS: open the downloaded .dmg; the user installs manually.
+            import subprocess as sp
+            try:
+                sp.Popen(["open", prepared["asset"]], close_fds=True)
+            except Exception as exc:  # noqa: BLE001
+                return {"error": f"Could not open the downloaded .dmg: {exc}",
+                        "path": prepared["asset"],
+                        "release_url": info.get("release_url", "")}
             return {
-                "error": (
-                    "Automatic updates are only supported for the Windows "
-                    "executable. Please download the latest release manually"
-                    + (f" from {release_url}" if release_url else " from GitHub")
-                    + " and install it."
-                ),
-                "manual_update_required": True,
-                "release_url": release_url,
+                "status": "dmg_opened",
+                "path": prepared["asset"],
+                "version": info.get("latest_version", ""),
+                "message": ("The downloaded .dmg was opened — install MoodleMCP "
+                            "from it (drag into Applications) and restart the app."),
             }
-        return _apply_frozen_update(info)
+        if action == "run_helper_and_exit":
+            _launch_update_script_and_exit(Path(prepared["script"]))
+            # never returns on success
+            return {"status": "update_started", "version": info.get("latest_version", "")}
+        return prepared
     return _apply_source_update(info)
 
 
@@ -331,44 +444,11 @@ def _copy_tree_over(source: Path, target: Path) -> None:
             shutil.copy2(item, dest)
 
 
-def _apply_frozen_update(info: dict) -> dict:
-    """Download the release EXE and swap it in via a helper batch script.
-
-    Windows cannot overwrite a running executable, so a small ``cmd`` script
-    is written next to the app that waits for this PID to exit, copies the
-    downloaded EXE over the current one, launches it and cleans up.  The
-    script is started detached and the current process exits immediately.
-    """
-    import requests
-
-    download_url = info.get("download_url", "")
-    if not download_url:
-        return {"error": f"No downloadable release asset ({_release_asset_name()}) found."}
-
-    ensure_app_dirs()
-    new_exe = CACHE_DIR / "MoodleMCP_new.exe"
-    try:
-        response = requests.get(
-            download_url,
-            headers={"User-Agent": _USER_AGENT},
-            timeout=_DOWNLOAD_TIMEOUT,
-            stream=True,
-        )
-        response.raise_for_status()
-        with new_exe.open("wb") as handle:
-            for chunk in response.iter_content(chunk_size=1 << 20):
-                if chunk:
-                    handle.write(chunk)
-    except requests.exceptions.RequestException as exc:
-        try:
-            new_exe.unlink(missing_ok=True)
-        except OSError:
-            pass
-        return {"error": f"Could not download the update: {exc}"}
-
+def _write_windows_bat(script_path: Path, new_exe: Path) -> None:
+    """Write the Windows helper .bat: wait for this PID to exit, copy the
+    downloaded EXE over the running one, relaunch, clean up."""
     old_exe = Path(sys.executable).resolve()
     pid = os.getpid()
-    script_path = CACHE_DIR / "apply_update.bat"
     script = (
         "@echo off\r\n"
         f'set "OLD_EXE={old_exe}"\r\n'
@@ -388,37 +468,93 @@ def _apply_frozen_update(info: dict) -> dict:
         'del "%NEW_EXE%" >NUL 2>&1\r\n'
         'del "%~f0"\r\n'
     )
-    try:
-        script_path.write_text(script, encoding="utf-8")
-    except OSError as exc:
-        try:
-            new_exe.unlink(missing_ok=True)
-        except OSError:
-            pass
-        return {"error": f"Could not write the update script: {exc}"}
+    script_path.write_text(script, encoding="utf-8")
 
-    _LOGGER.info("Frozen update staged; launching helper script and exiting.")
-    _launch_update_script_and_exit(script_path)
-    # _launch_update_script_and_exit never returns on success.
-    return {"status": "update_started", "version": info.get("latest_version", "")}
+
+def _write_linux_sh(script_path: Path, new_bin: Path) -> None:
+    """Write the Linux helper .sh: wait for this PID to exit, replace the
+    binary, make it executable, relaunch, clean up."""
+    old_bin = Path(sys.executable).resolve()
+    pid = os.getpid()
+    script = (
+        "#!/bin/sh\n"
+        "# MoodleMCP update helper: wait for the app to exit, swap in the new\n"
+        "# binary, restart it and clean up.\n"
+        f'while kill -0 {pid} 2>/dev/null; do sleep 1; done\n'
+        f'cp "{new_bin}" "{old_bin}" && chmod +x "{old_bin}"\n'
+        f'nohup "{old_bin}" >/dev/null 2>&1 &\n'
+        f'rm -f "{new_bin}" "$0"\n'
+    )
+    script_path.write_text(script, encoding="utf-8")
+    os.chmod(script_path, 0o755)
+
+
+def prepare_install(info: dict | None = None) -> dict:
+    """Stage an install of the latest update (frozen mode).
+
+    Makes sure the release asset is downloaded into ``Cache/update/``
+    (:func:`download_update`) and writes the platform helper file there:
+    ``apply_update.bat`` on Windows, ``apply_update.sh`` on Linux.  On macOS
+    the action is ``open_dmg`` — the caller opens the downloaded .dmg.
+    Source checkouts need no staging (``action=apply_source``).
+    """
+    if info is None:
+        info = check_for_update()
+    if info.get("error"):
+        return {"error": info["error"]}
+    if not info.get("update_available"):
+        return {"status": "up_to_date",
+                "current_version": info.get("current_version", "")}
+    mode = info.get("mode", "frozen" if getattr(sys, "frozen", False) else "source")
+    latest = info.get("latest_version", "")
+    if mode != "frozen":
+        return {"status": "prepared", "mode": "source", "action": "apply_source",
+                "latest_version": latest}
+
+    dl = download_update(info)
+    if dl.get("error"):
+        return {"error": dl["error"]}
+    asset_path = Path(dl["path"])
+    ensure_app_dirs()
+    UPDATE_DIR.mkdir(parents=True, exist_ok=True)
+
+    if sys.platform == "win32":
+        script = UPDATE_DIR / "apply_update.bat"
+        _write_windows_bat(script, asset_path)
+        return {"status": "prepared", "action": "run_helper_and_exit",
+                "script": str(script), "asset": str(asset_path),
+                "asset_status": dl.get("status", "downloaded"),
+                "latest_version": latest}
+    if sys.platform == "darwin":
+        return {"status": "prepared", "action": "open_dmg",
+                "asset": str(asset_path),
+                "asset_status": dl.get("status", "downloaded"),
+                "latest_version": latest}
+    script = UPDATE_DIR / "apply_update.sh"
+    _write_linux_sh(script, asset_path)
+    return {"status": "prepared", "action": "run_helper_and_exit",
+            "script": str(script), "asset": str(asset_path),
+            "asset_status": dl.get("status", "downloaded"),
+            "latest_version": latest}
 
 
 def _launch_update_script_and_exit(script_path: Path) -> None:
-    """Start the helper script detached, then terminate this process."""
+    """Start the helper script detached (.bat via cmd on Windows, .sh via
+    /bin/sh elsewhere), then terminate this process."""
     import subprocess as sp
 
-    creation_flags = 0
-    if sys.platform == "win32":
+    if sys.platform == "win32" or script_path.suffix.lower() == ".bat":
         creation_flags = (
             getattr(sp, "DETACHED_PROCESS", 0)
             | getattr(sp, "CREATE_NEW_PROCESS_GROUP", 0)
         )
+        cmd = ["cmd", "/c", str(script_path)]
+        popen_kwargs: dict = {"creationflags": creation_flags}
+    else:
+        cmd = ["/bin/sh", str(script_path)]
+        popen_kwargs = {}
     try:
-        sp.Popen(
-            ["cmd", "/c", str(script_path)],
-            creationflags=creation_flags,
-            close_fds=True,
-        )
+        sp.Popen(cmd, close_fds=True, **popen_kwargs)
     except Exception as exc:  # noqa: BLE001
         _LOGGER.error("Could not launch the update script: %s", exc)
     # Give the child a moment to detach, then hard-exit so Windows releases

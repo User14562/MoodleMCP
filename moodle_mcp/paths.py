@@ -30,6 +30,7 @@ TOKEN_STORE: Path = CONFIG_DIR / "wstoken.json"
 INDEX_DB: Path = CACHE_DIR / "index.sqlite3"
 PLAYWRIGHT_BROWSERS_DIR: Path = CACHE_DIR / "playwright-browsers"
 TESSERACT_BIN: Path = CACHE_DIR / "bin" / "tesseract.exe"
+UPDATE_DIR: Path = CACHE_DIR / "update"
 ICONS_DIR: Path = RESOURCE_ROOT / "icons"
 
 LEGACY_TOKEN_STORE: Path = Path.home() / ".moodle_mcp_wstoken.json"

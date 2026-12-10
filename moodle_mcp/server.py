@@ -42,7 +42,13 @@ from .settings import load_settings, save_settings
 from .tools import register_all_tools
 from .prompts import register_prompts
 from .tools.calendar import _CalendarIcsASGIWrapper
-from .updater import check_for_update, apply_update, restart_application, get_current_version
+from .updater import (
+    check_for_update,
+    download_update,
+    apply_update,
+    restart_application,
+    get_current_version,
+)
 from .ui_theme import (
     Button,
     Checkbutton,
@@ -488,6 +494,7 @@ class App:
                     command=self._on_auto_update_change).pack(side="right")
         self._pending_update = None
         self._update_check_thread = None
+        self._update_download_thread = None
 
     def _build_footer(self):
         Separator(self.root).pack(fill="x", padx=12, pady=(0, 8))
@@ -1070,24 +1077,72 @@ class App:
         current = result.get("current_version", "?")
         if result.get("update_available"):
             latest = result.get("latest_version", "?")
-            self._set_update_status(f"Update available: {latest} (current: {current})", "warn")
-            self.install_update_btn.config(state="normal")
             self._pending_update = result
+            self.install_update_btn.config(state="normal")
             self._log(f"Update available from GitHub: {latest} (current: {current})")
+            if (result.get("mode") == "frozen" and result.get("download_url")
+                    and not result.get("downloaded")):
+                # Auto-download the update asset into Cache/update/ so the
+                # install step is instant and works offline.
+                self._set_update_status(
+                    f"Update available: {latest} — downloading to Cache …", "warn")
+                self._start_update_download(result)
+            elif result.get("downloaded"):
+                self._set_update_status(
+                    f"Update {latest} ready in Cache/update — click Update now "
+                    f"to install (current: {current})", "warn")
+            else:
+                self._set_update_status(
+                    f"Update available: {latest} (current: {current})", "warn")
         else:
             self._set_update_status(f"Up to date — {current}", "ok")
             self.install_update_btn.config(state="disabled")
             self._pending_update = None
+
+    def _start_update_download(self, result):
+        if (self._update_download_thread
+                and self._update_download_thread.is_alive()):
+            return
+        self._update_download_thread = threading.Thread(
+            target=self._download_update_worker, args=(result,), daemon=True)
+        self._update_download_thread.start()
+
+    def _download_update_worker(self, result):
+        dl = download_update(result)
+        try:
+            self.root.after(0, lambda: self._download_update_done(dl))
+        except tk.TclError:
+            pass
+
+    def _download_update_done(self, dl):
+        if dl.get("error"):
+            self._set_update_status(
+                f"Update download failed: {dl['error']}", "err")
+            self._log(f"Update download failed: {dl['error']} "
+                      "(install will retry the download)")
+            return
+        if dl.get("status") in ("downloaded", "already_downloaded"):
+            latest = dl.get("latest_version", "?")
+            self._set_update_status(
+                f"Update {latest} saved in Cache/update — click Update now "
+                "to install", "warn")
+            self._log(f"Update {latest} cached at {dl.get('path')}")
+            if self._pending_update is not None:
+                self._pending_update["downloaded"] = True
+                self._pending_update["downloaded_path"] = dl.get("path", "")
 
     def _on_install_update(self):
         if not self._pending_update:
             return
         from tkinter import messagebox
         latest = self._pending_update.get("latest_version", "?")
-        if not messagebox.askyesno(
-                "Install update",
-                f"Update MoodleMCP to {latest}?\n\n"
-                "The application will restart automatically."):
+        if getattr(sys, "frozen", False) and sys.platform == "darwin":
+            question = (f"Open the downloaded update {latest} (.dmg) from "
+                        "Cache/update and install it manually?")
+        else:
+            question = (f"Update MoodleMCP to {latest}?\n\n"
+                        "The application will restart automatically.")
+        if not messagebox.askyesno("Install update", question):
             return
         self.install_update_btn.config(state="disabled")
         self.check_update_btn.config(state="disabled")
@@ -1109,6 +1164,15 @@ class App:
         if result.get("error"):
             self._set_update_status(f"Update failed: {result['error']}", "err")
             self._log(f"Update failed: {result['error']}")
+            self.install_update_btn.config(state="normal")
+            self.check_update_btn.config(state="normal")
+            return
+        if result.get("status") == "dmg_opened":
+            # macOS: the downloaded .dmg was opened; install is manual.
+            self._set_update_status(
+                f"Update .dmg opened: {result.get('path', '')} — install manually",
+                "ok")
+            self._log(result.get("message", "Update .dmg opened."))
             self.install_update_btn.config(state="normal")
             self.check_update_btn.config(state="normal")
             return

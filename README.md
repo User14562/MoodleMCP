@@ -12,8 +12,9 @@ AI agent (Claude Desktop, Cursor, …)  ──MCP/HTTP──▶  MoodleMCP (loca
 ```
 
 - One Streamable HTTP endpoint, default `http://127.0.0.1:8765/mcp` — connect any MCP client to it.
-- 80+ MCP tools covering courses, files, search, assignments, quizzes, calendar, messages,
-  notifications, profile, private files, books, forums, wikis, chats and publications.
+- A wide range of MCP tools covering courses, files, search, assignments, quizzes, calendar,
+  messages, notifications, profile, private files, books, forums, wikis, chats and
+  publications. (Updates are handled in the GUI, not via tools.)
 - Authenticates with **your own** Moodle login — no separate credentials, no shared accounts.
   Moodle's server-side permissions apply to every call.
 - Small Tkinter GUI for sign-in and server control; prebuilt Windows and macOS builds on
@@ -32,7 +33,7 @@ AI agent (Claude Desktop, Cursor, …)  ──MCP/HTTP──▶  MoodleMCP (loca
 | Profile & users | Read/search visible profiles, update your own profile and preferences |
 | My files | List, upload and remove files in the private "My files" area |
 | Activities | Books (chapters + full-text search), forums, wikis, chats, publication submissions |
-| Self-update | Check for and install new releases from GitHub right from the agent |
+| Self-update | The GUI checks GitHub at startup, auto-downloads new releases into `Cache/update/` and installs them on demand |
 
 ## Requirements
 
@@ -242,11 +243,15 @@ from the course listing), not the course-module id from `view.php?id=…` URLs.
   `get_publication_files(module_id, student_name)`,
   `list_publication_submitters(module_id, max_users=100)`.
 
-### Self-update
+### Self-update (GUI only — not exposed as MCP tools)
 
-- `check_update()` — compare the running version with the latest GitHub release.
-- `install_update(confirm=true)` — download and install it (source checkout: git/zip update +
-  self-restart; frozen builds: swap in the new binary and restart).
+The update flow is deliberately driven by the user in the GUI, not by the agent: at startup
+("Check at startup") the app compares the running version with the latest GitHub release and,
+when an update exists, **automatically downloads the release asset into `Cache/update/`**. The
+**Update now** button then installs from that cache: on Windows a helper `apply_update.bat`
+waits for the app to exit, swaps in the new `MoodleMCP.exe` and restarts it; on Linux the same
+via `apply_update.sh`; on macOS the downloaded `MoodleMCP-macos.dmg` is opened for manual
+install; a source checkout updates via git/zip and restarts itself.
 
 ## MCP prompts
 
@@ -281,7 +286,7 @@ endpoint carries your full Moodle access.
 - File downloads are restricted to HTTPS URLs on the configured Moodle host — the session
   cookie/token is never sent anywhere else.
 - Destructive tools require an explicit `confirm=true` (`messages_delete`,
-  `delete_calendar_event`, `quiz_submit`, `quiz_finish_attempt`, `install_update`, …).
+  `delete_calendar_event`, `quiz_submit`, `quiz_finish_attempt`, …).
 - Everything runs through Moodle's own web services and permission checks — the server cannot
   do anything your account could not do in the browser UI.
 
