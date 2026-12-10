@@ -66,12 +66,25 @@ jobs:
           --collect-all playwright --collect-all zxingcpp --collect-all keyring
           --collect-all ttkbootstrap
           moodle_mcp_server.py
-      - name: Package macOS app
-        run: ditto -c -k --sequesterRsrc --keepParent dist/MoodleMCP.app dist/MoodleMCP-macos.zip
+      - name: Install create-dmg
+        run: brew install create-dmg
+      - name: Build macOS disk image (drag-and-drop installer)
+        run: >-
+          create-dmg
+          --volname "MoodleMCP"
+          --window-pos 200 120
+          --window-size 660 420
+          --icon-size 110
+          --icon "MoodleMCP.app" 170 190
+          --app-drop-link 490 190
+          --hide-extension "MoodleMCP.app"
+          --no-internet-enable
+          dist/MoodleMCP-macos.dmg
+          dist/MoodleMCP.app
       - uses: actions/upload-artifact@v4
         with:
           name: macos
-          path: dist/MoodleMCP-macos.zip
+          path: dist/MoodleMCP-macos.dmg
 
   linux:
     runs-on: ubuntu-latest
@@ -120,9 +133,9 @@ jobs:
         run: |
           ls -l release-assets
           test -f release-assets/MoodleMCP.exe
-          test -f release-assets/MoodleMCP-macos.zip
+          test -f release-assets/MoodleMCP-macos.dmg
           test -f release-assets/MoodleMCP-linux
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" release-assets/MoodleMCP.exe release-assets/MoodleMCP-macos.zip release-assets/MoodleMCP-linux --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" release-assets/MoodleMCP.exe release-assets/MoodleMCP-macos.dmg release-assets/MoodleMCP-linux --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
