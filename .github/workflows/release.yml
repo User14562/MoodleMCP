@@ -125,6 +125,12 @@ jobs:
     needs: [windows, macos, linux]
     runs-on: ubuntu-latest
     steps:
+      # Full history + tags are needed for the changelog step (git log /
+      # git describe between the previous tag and this release tag).
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.ref }}
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
