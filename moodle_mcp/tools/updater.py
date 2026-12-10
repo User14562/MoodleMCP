@@ -35,10 +35,12 @@ def _register_updater_tools(server) -> None:
 
         State-changing: requires confirm=true.  In source mode the project
         is updated via git (or a GitHub zip download) and the process then
-        restarts itself.  In frozen mode the new MoodleMCP.exe is downloaded
-        and swapped in by a helper script after this process exits; the app
-        restarts automatically.  The MCP connection will drop during the
-        restart — reconnect afterwards.
+        restarts itself.  In the frozen Windows executable the new
+        MoodleMCP.exe is downloaded and swapped in by a helper script after
+        this process exits; the app restarts automatically.  Frozen macOS
+        and Linux builds cannot self-update — the tool returns the release
+        page URL so the user can install the new version manually.  The MCP
+        connection will drop during the restart — reconnect afterwards.
         """
         if confirm is not True:
             return json.dumps({

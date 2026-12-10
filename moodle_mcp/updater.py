@@ -7,11 +7,13 @@ Two run modes are supported:
   ``git reset --hard origin/main``.  When no ``.git`` directory exists
   (zip download), the source archive is downloaded from GitHub and the
   files are copied over the current installation.
-* **Frozen** (PyInstaller ``MoodleMCP.exe``): the latest release asset
-  ``MoodleMCP.exe`` is downloaded from the GitHub release and swapped in
-  via a temporary batch script (Windows cannot overwrite a running EXE
-  directly) that waits for the process to exit, replaces the binary and
-  restarts it.
+* **Frozen** (PyInstaller executable): only implemented for Windows — the
+  latest release asset ``MoodleMCP.exe`` is downloaded from the GitHub
+  release and swapped in via a temporary batch script (Windows cannot
+  overwrite a running EXE directly) that waits for the process to exit,
+  replaces the binary and restarts it.  Frozen macOS/Linux builds cannot
+  self-update; :func:`apply_update` returns a ``manual_update_required``
+  error with the release page URL instead.
 
 The current version is read from ``moodle_mcp._version.__version__`` when
 that file exists (the release workflow generates it at build time); in a
@@ -46,8 +48,17 @@ GITHUB_API_BASE = f"https://api.github.com/repos/{GITHUB_REPO}"
 LATEST_RELEASE_URL = f"{GITHUB_API_BASE}/releases/latest"
 SOURCE_ZIP_URL = f"https://github.com/{GITHUB_REPO}/archive/refs/heads/main.zip"
 
-# Asset name published by the release workflow (.github/workflows/release.yml).
-RELEASE_ASSET_NAME = "MoodleMCP.exe"
+# Asset names published by the release workflow (.github/workflows/release.yml).
+RELEASE_ASSET_NAMES = {
+    "win32": "MoodleMCP.exe",
+    "darwin": "MoodleMCP-macos.dmg",
+    "linux": "MoodleMCP-linux",
+}
+
+
+def _release_asset_name() -> str:
+    """Release asset name for the current platform."""
+    return RELEASE_ASSET_NAMES.get(sys.platform, "MoodleMCP.exe")
 
 _GITHUB_TIMEOUT = 30          # seconds for API calls
 _DOWNLOAD_TIMEOUT = 300       # seconds for asset downloads
@@ -177,7 +188,7 @@ def check_for_update() -> dict:
     result["release_url"] = str(release.get("html_url", ""))
     result["release_notes"] = str(release.get("body", "") or "")
 
-    asset = _find_release_asset(release, RELEASE_ASSET_NAME)
+    asset = _find_release_asset(release, _release_asset_name())
     if asset:
         result["download_url"] = str(asset.get("browser_download_url", ""))
 
@@ -209,6 +220,21 @@ def apply_update(info: dict | None = None) -> dict:
 
     mode = info.get("mode", "frozen" if getattr(sys, "frozen", False) else "source")
     if mode == "frozen":
+        if sys.platform != "win32":
+            # In-place self-update is only implemented for the Windows EXE
+            # (the helper-script swap relies on cmd.exe). On macOS/Linux the
+            # user must install the new release manually.
+            release_url = info.get("release_url", "")
+            return {
+                "error": (
+                    "Automatic updates are only supported for the Windows "
+                    "executable. Please download the latest release manually"
+                    + (f" from {release_url}" if release_url else " from GitHub")
+                    + " and install it."
+                ),
+                "manual_update_required": True,
+                "release_url": release_url,
+            }
         return _apply_frozen_update(info)
     return _apply_source_update(info)
 
@@ -317,7 +343,7 @@ def _apply_frozen_update(info: dict) -> dict:
 
     download_url = info.get("download_url", "")
     if not download_url:
-        return {"error": "No downloadable release asset (MoodleMCP.exe) found."}
+        return {"error": f"No downloadable release asset ({_release_asset_name()}) found."}
 
     ensure_app_dirs()
     new_exe = CACHE_DIR / "MoodleMCP_new.exe"
