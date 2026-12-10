@@ -1210,8 +1210,31 @@ def _apply_ws_site_info(info: dict) -> str:
 # REST (wstoken) mappings for the MCP tools
 # ---------------------------------------------------------------------------
 
+# Short-lived in-memory cache for the course list and per-course sections.
+# The LLM fires many search/list calls in a row and every core_course_get_contents
+# costs one HTTP round trip — caching makes repeated searches (and query
+# variants) effectively instant within the TTL.
+_CACHE_TTL_SECONDS = 300
+_courses_cache: tuple[float, list[dict]] | None = None
+_sections_cache: dict[int, tuple[float, list[dict]]] = {}
+_cache_lock = threading.Lock()
+
+
 def _ws_user_courses() -> list[dict]:
-    """Enrolled courses via core_enrol_get_users_courses (wstoken only)."""
+    """Enrolled courses via core_enrol_get_users_courses (wstoken only, cached)."""
+    global _courses_cache
+    with _cache_lock:
+        if (_courses_cache is not None
+                and time.time() - _courses_cache[0] < _CACHE_TTL_SECONDS):
+            return _courses_cache[1]
+    courses = _fetch_user_courses()
+    with _cache_lock:
+        _courses_cache = (time.time(), courses)
+    return courses
+
+
+def _fetch_user_courses() -> list[dict]:
+    """Enrolled courses via core_enrol_get_users_courses (uncached fetch)."""
     if not State.userid:
         ws_site_info()
     result = moodle_ws("core_enrol_get_users_courses", userid=State.userid)
@@ -1235,7 +1258,19 @@ def _ws_user_courses() -> list[dict]:
 
 
 def _ws_course_sections(course_id: int) -> list[dict]:
-    """Raw sections (with modules) via core_course_get_contents (wstoken only)."""
+    """Raw sections (with modules) via core_course_get_contents (cached)."""
+    with _cache_lock:
+        hit = _sections_cache.get(course_id)
+        if hit is not None and time.time() - hit[0] < _CACHE_TTL_SECONDS:
+            return hit[1]
+    sections = _fetch_course_sections(course_id)
+    with _cache_lock:
+        _sections_cache[course_id] = (time.time(), sections)
+    return sections
+
+
+def _fetch_course_sections(course_id: int) -> list[dict]:
+    """Raw sections (with modules) via core_course_get_contents (uncached)."""
     result = moodle_ws("core_course_get_contents", courseid=course_id)
     if not isinstance(result, list):
         raise MoodleError(
@@ -1688,9 +1723,33 @@ def _ws_upload_assignment_file(
 # Search across the enrolled courses (issue #6) — REST (wstoken) only
 # ---------------------------------------------------------------------------
 
-def _search_snippet(text: str, needle: str, width: int = 90) -> str:
-    """Short context snippet around the first case-insensitive match."""
-    index = text.casefold().find(needle)
+def _query_tokens(query: str) -> list[str]:
+    """Case-folded word tokens of a query (used for AND matching)."""
+    return [token for token in re.split(r"[^\w]+", query.casefold(), flags=re.UNICODE)
+            if token]
+
+
+def _field_matches(text: str, needle: str, tokens: list[str]) -> bool:
+    """True when the whole needle occurs in text, or when every query token
+    occurs as a substring (case-insensitive) — multi-word LLM queries like
+    "Binomialverteilung Formel" therefore match without requiring the exact
+    phrase."""
+    folded = text.casefold()
+    if needle in folded:
+        return True
+    return bool(tokens) and all(token in folded for token in tokens)
+
+
+def _search_snippet(text: str, needle: str, width: int = 90,
+                    tokens: list[str] | None = None) -> str:
+    """Short context snippet around the first case-insensitive match
+    (the whole needle, or otherwise the earliest query token)."""
+    folded = text.casefold()
+    index = folded.find(needle)
+    if index < 0 and tokens:
+        positions = [folded.find(token) for token in tokens]
+        positions = [pos for pos in positions if pos >= 0]
+        index = min(positions) if positions else -1
     if index < 0:
         return " ".join(text.split())[:width]
     start = max(0, index - width // 3)
@@ -1703,6 +1762,41 @@ def _search_snippet(text: str, needle: str, width: int = 90) -> str:
     return snippet
 
 
+# Match-field priority for ranking: concrete artifacts (activity/file names)
+# first, prose matches (descriptions, file content) last.
+_MATCH_PRIORITY = {
+    "activity_name": 0,
+    "file_name": 1,
+    "course_name": 2,
+    "section_title": 3,
+    "section_summary": 4,
+    "activity_description": 5,
+    "file_content": 6,
+}
+
+
+def _fetch_sections_parallel(courses: list[dict]) -> dict[int, list[dict] | None]:
+    """Fetch the sections of all courses concurrently (fills the section
+    cache). A course that fails to load yields None and is reported as a
+    warning instead of aborting the whole search."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not courses:
+        return {}
+
+    def _fetch(course: dict):
+        try:
+            return course["id"], _ws_course_sections(course["id"])
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("search: sections of course %s failed: %s",
+                            course["id"], exc)
+            return course["id"], None
+
+    workers = min(8, len(courses))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return dict(pool.map(_fetch, courses))
+
+
 def _ws_search(query: str, course_id: int | None, max_results: int,
                include_file_content: bool = False, max_files: int = 25) -> dict:
     """Full-text search over the enrolled courses (wstoken only): course names,
@@ -1711,6 +1805,7 @@ def _ws_search(query: str, course_id: int | None, max_results: int,
     files themselves (via the semantic index when it exists, otherwise by
     downloading and scanning up to max_files files directly)."""
     needle = query.casefold()
+    tokens = _query_tokens(query)
     courses = _ws_user_courses()
     if course_id is not None:
         courses = [course for course in courses if course["id"] == course_id]
@@ -1718,9 +1813,21 @@ def _ws_search(query: str, course_id: int | None, max_results: int,
             raise RuntimeError(
                 f"Course {course_id} is not among your enrolled courses (see list_courses).")
     scanned = courses[:_SEARCH_MAX_COURSES]
+    sections_by_course = _fetch_sections_parallel(scanned)
+    # Scan all courses (sections are cached after the first fetch), collect
+    # more than max_results, then rank and truncate — best hits first.
+    collect_cap = max(max_results * 4, 100)
     results = []
+    warnings = []
     for course in scanned:
-        if needle in course["name"].casefold():
+        if len(results) >= collect_cap:
+            break
+        sections = sections_by_course.get(course["id"])
+        if sections is None:
+            warnings.append(
+                f"course {course['id']} ({course['name']}) could not be read")
+            continue
+        if _field_matches(course["name"], needle, tokens):
             results.append({
                 "course_id": course["id"],
                 "course_name": course["name"],
@@ -1730,24 +1837,29 @@ def _ws_search(query: str, course_id: int | None, max_results: int,
                 "module_name": None,
                 "modtype": None,
                 "match": "course_name",
-                "snippet": _search_snippet(course["name"], needle),
+                "phrase": needle in course["name"].casefold(),
+                "snippet": _search_snippet(course["name"], needle, tokens=tokens),
             })
-        for section in _ws_course_sections(course["id"]):
+        for section in sections:
             base = {
                 "course_id": course["id"],
                 "course_name": course["name"],
                 "section_id": section["id"],
                 "section_title": section["title"],
             }
-            if needle in section["title"].casefold():
+            if _field_matches(section["title"], needle, tokens):
                 results.append({**base, "module_id": None, "module_name": None,
                                 "modtype": None, "match": "section_title",
-                                "snippet": _search_snippet(section["title"], needle)})
+                                "phrase": needle in section["title"].casefold(),
+                                "snippet": _search_snippet(section["title"], needle,
+                                                           tokens=tokens)})
             summary = _html_text(section.get("summary_html") or "")
-            if needle in summary.casefold():
+            if _field_matches(summary, needle, tokens):
                 results.append({**base, "module_id": None, "module_name": None,
                                 "modtype": None, "match": "section_summary",
-                                "snippet": _search_snippet(summary, needle)})
+                                "phrase": needle in summary.casefold(),
+                                "snippet": _search_snippet(summary, needle,
+                                                           tokens=tokens)})
             for module in section["modules"]:
                 if not isinstance(module, dict):
                     continue
@@ -1760,35 +1872,61 @@ def _ws_search(query: str, course_id: int | None, max_results: int,
                     if isinstance(item, dict) and item.get("filename"):
                         fields.append(("file_name", str(item["filename"])))
                 for match_field, text in fields:
-                    if text and needle in text.casefold():
+                    if text and _field_matches(text, needle, tokens):
                         results.append({
                             **base,
                             "module_id": module.get("id"),
                             "module_name": mod_name,
                             "modtype": str(module.get("modname") or ""),
                             "match": match_field,
-                            "snippet": _search_snippet(text, needle),
+                            "phrase": needle in text.casefold(),
+                            "snippet": _search_snippet(text, needle, tokens=tokens),
                         })
                         break
-            if len(results) >= max_results:
+            if len(results) >= collect_cap:
                 break
-        if len(results) >= max_results:
-            break
-    if include_file_content and len(results) < max_results:
-        content_results = _search_file_contents(
-            needle, scanned, max_results - len(results), max_files)
+    content_info = None
+    if include_file_content and len(results) < collect_cap:
+        content_results, content_info = _search_file_contents(
+            needle, tokens, scanned, collect_cap - len(results), max_files,
+            query=query)
         results.extend(content_results)
+    results.sort(key=lambda r: (
+        _MATCH_PRIORITY.get(r["match"], 9),
+        0 if r.get("phrase") else 1,
+        -float(r.get("score") or 0.0) if r["match"] == "file_content" else 0.0,
+        r["course_id"],
+        r["section_id"] or "",
+        str(r["module_id"] or ""),
+    ))
     total = len(results)
-    return {
+    ranked = results[:max_results]
+    for result in ranked:
+        result.pop("phrase", None)
+    output = {
         "query": query,
+        "query_tokens": tokens,
         "course_scope": course_id if course_id is not None else "all enrolled courses",
         "scanned_courses": len(scanned),
         "file_content_searched": include_file_content,
         "match_count": total,
-        "returned_count": min(total, max_results),
+        "returned_count": len(ranked),
         "truncated": total > max_results,
-        "results": results[:max_results],
+        "results": ranked,
     }
+    if warnings:
+        output["warnings"] = warnings
+    if content_info is not None:
+        output["file_content_info"] = content_info
+        if content_info.get("index_used") and not content_info.get("build_complete"):
+            output["hint"] = (
+                "The local index covers only part of your files — call "
+                "build_index() once for full coverage; search() then uses the "
+                "index alone and is much faster.")
+    if total > max_results:
+        output["hint"] = ("More matches available — narrow the scope with "
+                          "course_id=... or use more specific keywords.")
+    return output
 
 
 # ---------------------------------------------------------------------------
@@ -1885,62 +2023,154 @@ def _iter_course_files(course: dict) -> list[dict]:
     return entries
 
 
-def _content_match_snippet(text: str, needle: str) -> str:
-    return _search_snippet(text, needle)
+def _merge_content_results(kw_results: list[dict], sem_results: list[dict],
+                           max_results: int) -> list[dict]:
+    """Merge keyword (BM25 + substring) and semantic (cosine + BM25) index hits
+    by file_url. Scores are min-max normalized per list and blended 70/30 —
+    keyword first, because search queries are usually literal."""
+    by_url: dict[str, dict] = {}
+    for results, weight, score_key in ((kw_results, 0.7, "bm25"),
+                                       (sem_results, 0.3, "score")):
+        if not results:
+            continue
+        max_value = max(float(r.get(score_key) or 0.0) for r in results) or 1.0
+        for r in results:
+            url = r["file_url"]
+            norm = float(r.get(score_key) or 0.0) / max_value
+            entry = by_url.get(url)
+            if entry is None:
+                entry = {
+                    "course_id": r.get("course_id"),
+                    "course_name": r.get("course_name"),
+                    "section_id": r.get("section_id"),
+                    "section_title": r.get("section_title"),
+                    "module_id": r.get("module_id"),
+                    "module_name": r.get("module_name"),
+                    "modtype": r.get("modtype"),
+                    "file_name": r.get("file_name"),
+                    "file_url": url,
+                    "match": "file_content",
+                    "phrase": bool(r.get("phrase")),
+                    "snippet": r.get("snippet") or "",
+                    "score": 0.0,
+                }
+                by_url[url] = entry
+            entry["score"] = round(entry["score"] + weight * norm, 4)
+            if r.get("phrase"):
+                entry["phrase"] = True
+            if not entry["snippet"] and r.get("snippet"):
+                entry["snippet"] = r["snippet"]
+    merged = sorted(by_url.values(), key=lambda r: r["score"], reverse=True)
+    return merged[:max_results]
 
 
-def _search_file_contents(needle: str, courses: list[dict],
-                          max_results: int, max_files: int) -> list[dict]:
-    """Match the needle against the extracted text of course files.
+def _search_file_contents(needle: str, tokens: list[str], courses: list[dict],
+                          max_results: int, max_files: int,
+                          query: str = "") -> tuple[list[dict], dict]:
+    """Global content search over the extracted text of course files.
 
-    Prefers the local semantic index (fast, no downloads); falls back to a
-    direct bounded scan of the files when the index is empty."""
-    # Fast path: the local index (built by build_index) already holds the text.
-    try:
-        from .index import keyword_content_search
-        indexed = keyword_content_search(needle, [c["id"] for c in courses],
-                                         max_results)
-        if indexed is not None:
-            return indexed
-    except Exception:  # noqa: BLE001 - index is best-effort, direct scan below
-        pass
+    Uses the local semantic index automatically: when the index is empty for
+    the scope, a bounded index is built on the fly; keyword (BM25 + substring)
+    and semantic (cosine + BM25) hits are merged. Files the index does not
+    cover are scanned directly (bounded parallel download scan, max_files).
+    Returns (results, info)."""
+    from concurrent.futures import ThreadPoolExecutor
+    from .index import (
+        build_index,
+        index_indexed_fileurls,
+        index_scope_stats,
+        keyword_content_search,
+        semantic_file_search,
+    )
+
+    course_ids = [c["id"] for c in courses]
+    info = {"index_used": False, "index_chunks": 0, "build_complete": None,
+            "auto_built": False, "scanned_files": 0}
+
+    stats = index_scope_stats(course_ids)
+    if stats["chunks"] == 0:
+        # No index yet — build a bounded one automatically so the semantic
+        # index is used from the first content search on.
+        budget = min(max(max_files * 2, 50), 200)
+        try:
+            build_index(course_ids[0] if len(course_ids) == 1 else None,
+                        max_files=budget, force=False)
+            stats = index_scope_stats(course_ids)
+            info["auto_built"] = stats["chunks"] > 0
+        except Exception as exc:  # noqa: BLE001 - direct scan below
+            _LOGGER.warning("search: auto index build failed: %s", exc)
+
     results = []
-    scanned_files = 0
+    indexed_urls: set[str] = set()
+    if stats["chunks"] > 0:
+        kw = keyword_content_search(needle, course_ids, max_results,
+                                    tokens=tokens) or []
+        # Semantic-only hits need a higher floor: hashed-embedding cosine alone
+        # produces noise below ~0.25 blend score (keyword hits are unaffected).
+        sem = semantic_file_search(query or needle, course_ids, max_results,
+                                   min_score=0.25)
+        results = _merge_content_results(kw, sem, max_results)
+        indexed_urls = index_indexed_fileurls(course_ids)
+        info.update(index_used=True, index_chunks=stats["chunks"],
+                    build_complete=stats["build_complete"])
+
+    # Direct scan of the files the index does not cover (all files when there
+    # is no index at all), bounded by max_files.
+    candidates = []
     for course in courses:
-        if len(results) >= max_results or scanned_files >= max_files:
+        if len(candidates) >= max_files:
             break
         try:
             files = _iter_course_files(course)
         except MoodleError:
             continue
         for entry in files:
-            if len(results) >= max_results or scanned_files >= max_files:
+            if len(candidates) >= max_files:
                 break
+            if indexed_urls and entry["fileurl"] in indexed_urls:
+                continue
             size = entry.get("size_bytes")
             if isinstance(size, int) and size > _SEARCH_CONTENT_MAX_FILE_BYTES:
                 continue
-            scanned_files += 1
-            try:
-                content, filename, _ct = _ws_download_bytes(
-                    entry["fileurl"], max_bytes=_SEARCH_CONTENT_MAX_FILE_BYTES)
-                text = extract_file_text(content, filename)
-            except Exception:  # noqa: BLE001 - unreadable/unsupported files are skipped
+            candidates.append(entry)
+    info["scanned_files"] = len(candidates)
+
+    seen_urls = {r["file_url"] for r in results}
+
+    def _scan(entry: dict):
+        try:
+            content, filename, _ct = _ws_download_bytes(
+                entry["fileurl"], max_bytes=_SEARCH_CONTENT_MAX_FILE_BYTES)
+            text = extract_file_text(content, filename)
+        except Exception:  # noqa: BLE001 - unreadable/unsupported files are skipped
+            return None
+        if not _field_matches(text, needle, tokens):
+            return None
+        return {
+            "course_id": entry["course_id"],
+            "course_name": entry["course_name"],
+            "section_id": entry["section_id"],
+            "section_title": entry["section_title"],
+            "module_id": entry["module_id"],
+            "module_name": entry["module_name"],
+            "modtype": entry["modtype"],
+            "file_name": entry["filename"],
+            "file_url": entry["fileurl"],
+            "match": "file_content",
+            "phrase": needle in text.casefold(),
+            "snippet": _search_snippet(text, needle, tokens=tokens),
+        }
+
+    workers = min(4, max(1, len(candidates)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for hit in pool.map(_scan, candidates):
+            if hit is None or hit["file_url"] in seen_urls:
                 continue
-            if needle in text.casefold():
-                results.append({
-                    "course_id": entry["course_id"],
-                    "course_name": entry["course_name"],
-                    "section_id": entry["section_id"],
-                    "section_title": entry["section_title"],
-                    "module_id": entry["module_id"],
-                    "module_name": entry["module_name"],
-                    "modtype": entry["modtype"],
-                    "file_name": entry["filename"],
-                    "file_url": entry["fileurl"],
-                    "match": "file_content",
-                    "snippet": _content_match_snippet(text, needle),
-                })
-    return results
+            results.append(hit)
+            seen_urls.add(hit["file_url"])
+            if len(results) >= max_results:
+                break
+    return results, info
 
 
 # ---------------------------------------------------------------------------

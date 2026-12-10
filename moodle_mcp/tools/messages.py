@@ -155,14 +155,23 @@ def _register_message_tools(server) -> None:
             message:  message text.
         """
         try:
-            result = moodle_ws(
-                "core_message_send_messages_to_users",
-                messages=[{
-                    "touserid": userid,
-                    "text": message,
-                    "textformat": 1,  # FORMAT_HTML
-                }],
-            )
+            userid = _positive_integer(userid, "userid")
+            if not isinstance(message, str) or not message.strip():
+                raise ToolValidationError("message", "Must be non-empty text.")
+            payload = {
+                "messages[0][touserid]": userid,
+                "messages[0][text]": message,
+                "messages[0][textformat]": 1,  # FORMAT_HTML
+            }
+            try:
+                result = moodle_ws("core_message_send_messages_to_users", **payload)
+            except MoodleError as exc:
+                if exc.code != "invalidrecord":
+                    raise
+                # Some Moodle instances do not register
+                # core_message_send_messages_to_users in external_functions;
+                # fall back to the legacy instant-message function.
+                result = moodle_ws("core_message_send_instant_messages", **payload)
             return json.dumps(result, ensure_ascii=False, indent=2)
         except Exception as e:  # noqa: BLE001
             return json.dumps({"error": str(e)}, ensure_ascii=False)

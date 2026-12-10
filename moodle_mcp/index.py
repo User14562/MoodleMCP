@@ -222,6 +222,12 @@ def build_index(course_id: int | None = None, max_files: int = _MAX_FILES_PER_BU
                         stats["files_failed"] += 1
             conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?,?)",
                          ("last_build", time.strftime("%Y-%m-%dT%H:%M:%S%z")))
+            # Complete only when the run did not hit the max_files cap — an
+            # incomplete index means files remain that search() must scan
+            # directly.
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?,?)",
+                ("build_complete", "1" if stats["files_seen"] < max_files else "0"))
             conn.commit()
         finally:
             conn.close()
@@ -367,7 +373,9 @@ def semantic_search(query: str, course_id: int | None = None, top_k: int = 10,
                                        min_score, semantic_weight=0.65)
     if results is None:
         return {"query": query, "indexed_chunks": 0,
-                "hint": "The index is empty — call build_index first.",
+                "hint": "The index is empty — call build_index first, or use "
+                        "search(include_file_content=true), which builds a "
+                        "bounded index automatically on first use.",
                 "results": []}
     return {
         "query": query,
@@ -386,7 +394,8 @@ def semantic_search(query: str, course_id: int | None = None, top_k: int = 10,
 
 
 def keyword_content_search(needle: str, course_ids: list[int] | None,
-                           max_results: int) -> list[dict] | None:
+                           max_results: int,
+                           tokens: list[str] | None = None) -> list[dict] | None:
     """BM25-only search over the indexed file text, shaped like _ws_search
     results (match='file_content'). Returns None when the index is empty so
     the caller can fall back to a direct scan."""
@@ -394,26 +403,39 @@ def keyword_content_search(needle: str, course_ids: list[int] | None,
     if not chunks:
         return None
     qtokens = _tokenize(needle)
+    if tokens is None:
+        tokens = qtokens
     texts = [c[2] for c in chunks]
     bm25 = _bm25_scores(qtokens, texts)
     needle_folded = needle.casefold()
-    # Substring bonus: German compounds ("Formel" inside "Formelbuchstaben")
-    # would not match as whole tokens.
+    # Substring bonus per query token: German compounds ("Formel" inside
+    # "Formelbuchstaben") would not match as whole tokens.
     best_per_file: dict[str, dict] = {}
     for (fileurl, pos, text, emb), bm in zip(chunks, bm25):
-        sub = 2.0 if len(needle_folded) >= 3 and needle_folded in text.casefold() else 0.0
+        folded = text.casefold()
+        sub = 0.0
+        anchor = -1
+        if len(needle_folded) >= 3 and needle_folded in folded:
+            sub += 2.0
+            anchor = folded.find(needle_folded)
+        for token in tokens:
+            if len(token) >= 3 and token in folded:
+                sub += 1.5
+                token_pos = folded.find(token)
+                if anchor < 0 or token_pos < anchor:
+                    anchor = token_pos
         bm = bm + sub
         if bm <= 0:
             continue
         current = best_per_file.get(fileurl)
         if current is None or bm > current["bm25"]:
             m = meta[fileurl]
-            snippet = " ".join(text.split())[:300]
-            if len(needle_folded) >= 3 and needle_folded in text.casefold():
-                idx_pos = text.casefold().find(needle_folded)
-                start = max(0, idx_pos - 60)
+            if anchor >= 0:
+                start = max(0, anchor - 60)
                 snippet = ("..." if start > 0 else "") + " ".join(
-                    text[start:idx_pos + len(needle_folded) + 120].split()) + "..."
+                    text[start:anchor + 180].split()) + "..."
+            else:
+                snippet = " ".join(text.split())[:300]
             best_per_file[fileurl] = {
                 "course_id": m["course_id"], "course_name": None,
                 "section_id": m["section_id"], "section_title": None,
@@ -425,3 +447,80 @@ def keyword_content_search(needle: str, course_ids: list[int] | None,
             }
     ranked = sorted(best_per_file.values(), key=lambda r: r["bm25"], reverse=True)
     return ranked[:max_results]
+
+
+def index_scope_stats(course_ids: list[int] | None) -> dict:
+    """Coverage of the index for the given courses (None = all courses)."""
+    with _LOCK:
+        conn = _connect()
+        try:
+            if course_ids:
+                placeholders = ",".join("?" for _ in course_ids)
+                ok = conn.execute(
+                    f"SELECT COUNT(*) FROM files WHERE status='ok' "
+                    f"AND course_id IN ({placeholders})", course_ids).fetchone()[0]
+                total = conn.execute(
+                    f"SELECT COUNT(*) FROM files WHERE course_id IN ({placeholders})",
+                    course_ids).fetchone()[0]
+                chunks = conn.execute(
+                    f"SELECT COUNT(*) FROM chunks c JOIN files f ON f.fileurl=c.fileurl "
+                    f"WHERE f.status='ok' AND f.course_id IN ({placeholders})",
+                    course_ids).fetchone()[0]
+            else:
+                ok = conn.execute(
+                    "SELECT COUNT(*) FROM files WHERE status='ok'").fetchone()[0]
+                total = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+                chunks = conn.execute(
+                    "SELECT COUNT(*) FROM chunks c JOIN files f ON f.fileurl=c.fileurl "
+                    "WHERE f.status='ok'").fetchone()[0]
+            complete = conn.execute(
+                "SELECT value FROM meta WHERE key='build_complete'").fetchone()
+            last_build = conn.execute(
+                "SELECT value FROM meta WHERE key='last_build'").fetchone()
+        finally:
+            conn.close()
+    return {
+        "files_ok": ok,
+        "files_total": total,
+        "chunks": chunks,
+        "build_complete": bool(complete and complete[0] == "1"),
+        "last_build": last_build[0] if last_build else None,
+    }
+
+
+def index_indexed_fileurls(course_ids: list[int] | None) -> set[str]:
+    """fileurls of all successfully indexed files in the scope (None = all)."""
+    conn = _connect()
+    try:
+        if course_ids:
+            placeholders = ",".join("?" for _ in course_ids)
+            rows = conn.execute(
+                f"SELECT fileurl FROM files WHERE status='ok' "
+                f"AND course_id IN ({placeholders})", course_ids).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT fileurl FROM files WHERE status='ok'").fetchall()
+    finally:
+        conn.close()
+    return {row[0] for row in rows}
+
+
+def semantic_file_search(query: str, course_ids: list[int] | None, top_k: int,
+                         min_score: float = 0.05) -> list[dict]:
+    """Embedding-cosine + BM25 search over the index, shaped like
+    keyword_content_search results (match='file_content'). Returns [] when the
+    index is empty."""
+    ranked, _n_chunks = _search_chunks(query, course_ids, top_k, min_score,
+                                       semantic_weight=0.65)
+    if ranked is None:
+        return []
+    return [{
+        "course_id": r["course_id"], "course_name": None,
+        "section_id": r["section_id"], "section_title": None,
+        "module_id": r["module_id"], "module_name": r["module_name"],
+        "modtype": r["modtype"],
+        "file_name": r["filename"], "file_url": r["fileurl"],
+        "match": "file_content", "score": r["score"],
+        "cosine": r["cosine"], "bm25": r["bm25"],
+        "snippet": r["snippet"],
+    } for r in ranked]

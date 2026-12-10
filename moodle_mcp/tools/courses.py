@@ -129,31 +129,46 @@ def _register_course_tools(server) -> None:
         Searches course names, section titles and summaries, activity names and
         descriptions, and file names inside course activities/folders of your
         enrolled courses. With include_file_content=true it also searches the
-        TEXT INSIDE the files (PDF, DOC, DOCX, PPTX, XLSX, ODT, HTML, TXT, … — text is
-        extracted on the fly): fast via the local index (build_index) when it is
-        filled, otherwise by downloading and scanning up to max_files files.
+        TEXT INSIDE the files (PDF, DOC, DOCX, PPTX, XLSX, ODT, HTML, TXT, …) —
+        the GLOBAL content search: the local semantic index is used
+        automatically (a bounded index is built on first use when the index is
+        empty; keyword-BM25 and embedding-cosine hits are merged), and only
+        files the index does not cover yet are downloaded and scanned directly
+        (bounded by max_files). The result's 'file_content_info' shows whether
+        the index was used, how many chunks it holds and how many files were
+        scanned.
 
         Arguments:
             query:                the text to look for (required, not empty).
+                                  Several words are combined with AND: every word
+                                  must occur in the matched text (case-insensitive,
+                                  substrings count — "Formel" also matches
+                                  "Formelsammlung"). An exact phrase match ranks
+                                  higher. Prefer 2-4 specific keywords over long
+                                  sentences.
             course_id:            OPTIONAL numeric course id from list_courses to
                                   restrict the search to one course; omit to search
-                                  all your courses.
+                                  all your courses. Narrowing to one course is
+                                  much faster when you already know the course.
             max_results:          OPTIONAL maximum number of matches returned (1-200).
             include_file_content: OPTIONAL, default false — also match inside the
                                   extracted text of course files.
             max_files:            OPTIONAL, only with include_file_content — maximum
-                                  number of files scanned directly when the index
-                                  is empty (1-100).
+                                  number of not-yet-indexed files scanned directly
+                                  (1-100).
 
-        Returns a JSON object with 'results': each match has course_id,
-        course_name, section_id, section_title, module_id (course_module_id),
-        module_name, modtype, 'match' (course_name / section_title /
-        section_summary / activity_name / activity_description / file_name /
-        file_content), 'file_name'/'file_url' for file hits, and a text
-        'snippet' around the match. Use module_id with download_file /
+        Returns a JSON object with 'results', ranked best-first: activity and
+        file-name hits come before course/section names, descriptions and file
+        content; exact-phrase matches come before token matches. Each match has
+        course_id, course_name, section_id, section_title, module_id
+        (course_module_id), module_name, modtype, 'match' (course_name /
+        section_title / section_summary / activity_name / activity_description
+        / file_name / file_content), 'file_name'/'file_url' for file hits, and
+        a text 'snippet' around the match. Use module_id with download_file /
         read_file_text / list_folder_files — or file_url with download_file —
-        to open a matched file. semantic_search() queries the index with
-        embeddings for meaning-based matches."""
+        to open a matched file. Repeated searches are fast: the course
+        structure is cached briefly on the server. semantic_search() queries
+        the index with embeddings for meaning-based matches."""
         try:
             if not isinstance(query, str) or not query.strip():
                 raise ToolValidationError("query", "Must not be empty.")

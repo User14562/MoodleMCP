@@ -1,244 +1,314 @@
 # Moodle MCP Server
 
-A tiny [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) server that lets an AI agent
-list your Moodle courses, browse the folders/files inside a course, and download files.
+A local [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) server that gives an AI
+agent direct access to your Moodle account: browse courses and files, search everything, read
+documents, work through quizzes, manage your calendar, send messages, and more.
 
-It reuses your existing browser login session (the `MoodleSession` cookie you get after signing in
-through Microsoft), so no separate login code is needed. The server runs locally and exposes an MCP
-endpoint that any MCP client (Claude Desktop, Cursor, etc.) can connect to.
+```
+AI agent (Claude Desktop, Cursor, …)  ──MCP/HTTP──▶  MoodleMCP (local, port 8765)
+                                                          │ wstoken / session cookie
+                                                          ▼
+                                                    your Moodle (moodle-hnbk.de …)
+```
+
+- One Streamable HTTP endpoint, default `http://127.0.0.1:8765/mcp` — connect any MCP client to it.
+- 80+ MCP tools covering courses, files, search, assignments, quizzes, calendar, messages,
+  notifications, profile, private files, books, forums, wikis, chats and publications.
+- Authenticates with **your own** Moodle login — no separate credentials, no shared accounts.
+  Moodle's server-side permissions apply to every call.
+- Small Tkinter GUI for sign-in and server control; prebuilt Windows and macOS builds on
+  [GitHub Releases](https://github.com/User14562/MoodleMCP/releases).
+
+## Features at a glance
+
+| Area | What you can do |
+|---|---|
+| Courses & files | List courses → sections → files/folders, download files, extract text from PDF/DOCX/PPTX/XLSX/ODT/HTML/TXT (OCR for scanned files/images), convert documents to PDF |
+| Search | Full-text search over all courses — names, descriptions, file names **and file contents**; multi-word AND queries, ranked results, fast repeated searches via a short-lived server-side cache; optional local semantic index (BM25 + hashed embeddings, fully offline) |
+| Assignments | Read instructions/rubrics/status, upload files or links as drafts, submit for grading |
+| Quizzes | Full attempt workflow: open, set answers, check, feedback, review, submit |
+| Calendar | List/create/update/delete events, import remote `.ics`, export `.ics` or get a subscription URL |
+| Messages | List conversations and messages, send messages, list/mark-read system notifications |
+| Profile & users | Read/search visible profiles, update your own profile and preferences |
+| My files | List, upload and remove files in the private "My files" area |
+| Activities | Books (chapters + full-text search), forums, wikis, chats, publication submissions |
+| Self-update | Check for and install new releases from GitHub right from the agent |
 
 ## Requirements
 
 - Python 3.11+
-- `tkinter` (the GUI) — on Debian/Ubuntu install the `python3-tk` system package
-- The dependencies in `requirements.txt`:
+- `tkinter` for the GUI — on Debian/Ubuntu install the system package `python3-tk`
+- Python dependencies:
 
   ```bash
   pip install -r requirements.txt
   ```
 
-## Usage
+Optional, auto-detected when present: `pypdf` (PDF text layer), Tesseract **or** EasyOCR
+(`pip install easyocr torch`) for OCR of scans/images, LibreOffice (`soffice`) for DOCX→PDF
+conversion, `zxing-cpp` + `numpy` (fallback: `opencv-python-headless`) for QR decoding.
 
-Run the script:
+## Quick start
 
 ```bash
-python moodle_mcp_server.py
+git clone <this repo>
+cd MoodleMCP
+pip install -r requirements.txt
+python moodle_mcp_server.py        # or: python -m moodle_mcp
 ```
 
-Prebuilt executables are available on the
-[GitHub Releases page](https://github.com/User14562/MoodleMCP/releases). Windows may show a
-SmartScreen warning because the executable is unsigned. The executables include Chromium for
-browser sign-in.
+1. The GUI window opens. Sign in — either let the temporary browser window do the Microsoft
+   sign-in (the `MoodleSession` cookie is imported automatically), or paste your
+   `MoodleSession` cookie (full `MoodleSession=abc123` pair or just the raw value).
+2. After the cookie check, the server automatically fetches the mobile-app QR code from your
+   Moodle profile page, decodes it and redeems it once — this produces the durable
+   **web-service token (wstoken)** used by all REST-based tools. No manual copying involved.
+3. Pick a port (8765–8775, default 8765) and click **Start server**. Use **Copy endpoint** to
+   grab the URL.
 
-On macOS, download `MoodleMCP-macos.dmg`, open it, and drag **MoodleMCP** onto the
-**Applications** folder in the window that opens. Because the app is unsigned, the first launch
-is blocked by Gatekeeper: right-click the app in Applications and choose **Open** (or run
-`xattr -dr com.apple.quarantine /Applications/MoodleMCP.app` in Terminal) once.
+Prebuilt executables are on the
+[GitHub Releases page](https://github.com/User14562/MoodleMCP/releases) (Windows `.exe` with
+bundled Chromium for browser sign-in, macOS `.dmg`). The builds are unsigned: Windows shows a
+SmartScreen warning; on macOS right-click the app and choose **Open** once (or
+`xattr -dr com.apple.quarantine /Applications/MoodleMCP.app`).
 
-The small GUI window opens. Sign in with Microsoft in the temporary browser window to import your
-Moodle session automatically. Alternatively, paste your `MoodleSession` cookie — either the full
-`MoodleSession=abc123` pair or just the raw value (`abc123`). The session is checked automatically.
+### Connect an MCP client
 
-As an additional sign-in method there is a **web-service token (wstoken)** section — no text field,
-no manual copying. The wstoken is obtained only via the QR code:
+Add the endpoint to your client's MCP config (e.g. `.mcp.json`):
 
-- Click **Fetch QR from profile & redeem** (or let it run automatically once after a successful
-  cookie/browser sign-in when no wstoken is stored yet). With the session cookie, the server reads
-  the mobile-app QR code that Moodle embeds in your profile page (`/user/profile.php`,
-  `<div id="qrcode">` with a `data:image/png;base64,…` image — one GET, no sesskey needed),
-  decodes it (needs `zxing-cpp` + `numpy`; `opencv-python-headless` works as a fallback), and
-  redeems the contained `qrlogin` key
-  once via the `tool_mobile_get_tokens_for_qr_login` AJAX web-service call
-  (`POST /lib/ajax/service.php`, MoodleMobile user agent; on old Moodle versions via the legacy
-  `admin/tool/mobile/launch.php` redirect). The key was created from this PC's IP, so the IP
-  check always matches.
-- The section shows the token status: **Verify** re-checks it via `core_webservice_get_site_info`
-  and displays user, userid, site name and the number of available web-service functions;
-  **Remove** deletes the stored token.
-- The resulting `wstoken` is stored encrypted in `Config/wstoken.json` and reused on
-  every start — no re-login until the token is revoked (or the password changes; then fetch the QR
-  once more). When a wstoken is set, the tools use Moodle's REST web services
-  (`/webservice/rest/server.php`) with the token instead of the session cookie.
-
-QR keys are single-use and expire after a few minutes. A rejected key shows up as `invalidkey` with
-the HTTP status and a redacted server message in the log.
-
-Once the cookie is valid, select a port from 8765-8775 (8765 by default) and click **Start server**.
-The endpoint is shown in the window; use **Copy endpoint** to copy it for your MCP client:
-
-```
-http://127.0.0.1:8765/mcp
+```json
+{
+  "mcpServers": {
+    "moodle": {
+      "url": "http://127.0.0.1:8765/mcp",
+      "type": "http"
+    }
+  }
+}
 ```
 
-Any MCP client can now connect to that URL. Click **Stop server** (or close the window) to shut it down.
+Any Streamable HTTP MCP client can connect. On `initialize`, the server sends workflow
+`instructions`, and it exposes MCP **prompts** (see below). All ids passed to tools
+(`course_id`, `section_id`, `module_id`, `eventid`, …) are the numeric ids returned by the
+listing tools — never URLs or file paths.
 
-On first start, MoodleMCP creates `Cache/` and `Config/` beside the source project
-or executable. Both folders are excluded from Git. The local search index, OCR models,
-and temporary application files go in `Cache/`; settings and the encrypted token go in
-`Config/`. The selected port, network-access toggle, and auto-start toggle are saved
-automatically. Existing local token and index data are migrated where possible. The
-token's AES key is kept in the operating system's credential store.
+## Authentication
 
-### MCP tools
+Two layers, used side by side:
 
-The server exposes course/file browsing, assignment, upload, and calendar tools to
-the connected AI agent:
+- **Session cookie** (`MoodleSession`) — kept in process memory only, never written to disk.
+  Used for browser-session features (profile-page QR fetch, sesskey-backed pages).
+- **Web-service token (wstoken)** — a durable password-equivalent token for Moodle's REST API
+  (`/webservice/rest/server.php`). Obtained **only via QR login**: the server reads the QR code
+  that Moodle embeds in your profile page (`/user/profile.php`, `<div id="qrcode">` with a
+  base64 `data:image/png` image), decodes it, and redeems the contained one-time `qrlogin` key
+  via the unauthenticated AJAX function `tool_mobile_get_tokens_for_qr_login`
+  (`POST /lib/ajax/service.php` with a MoodleMobile user agent; legacy fallback:
+  `admin/tool/mobile/launch.php` on Moodle < 3.9). Because the key is created from this PC's
+  IP, the IP check always matches.
 
-- `list_courses()` — list all Moodle courses visible to you (returns id + name + `teachers`:
-  the course teachers, i.e. enrolled users with a non-student role — so courses are also
-  findable by teacher name, e.g. `search("Carbone")`). Call this first.
-- `list_course_sections(course_id)` — list the sections (folders) of a course.
-- `list_section_files(course_id, section_id)` — list the files inside one section. Modules with
-  `modtype="folder"` are sub-folders. Each file entry includes the upload metadata from Moodle:
-  `timecreated`/`timemodified` (unix epoch and `*_iso` ISO-8601 UTC), `author`/`uploaded_by`
-  (who uploaded the file), `filesize` and `mimetype`. Activity modules (e.g. `modtype="quiz"` or
-  `"chat"`) may include an `instance` field — the activity's instance id (quiz id, chat id, …)
-  used by the corresponding activity tools such as `quiz_info` or `chat_login`.
-- `list_folder_files(module_id)` — list the files inside a sub-folder (pass the `course_module_id`
-  from `list_section_files`), likewise with `timemodified`/`author`/`uploaded_by` per file.
-- `get_assignment_details(module_id)` — assignment instructions, files (with upload metadata),
-  status, the course `participants` list, and your own `submissions` with the uploaded files
-  (other participants' submissions are not exposed to student tokens).
-- `download_file(url, save_dir="", filename="")` — download a file to disk (a module link or a direct
-  `pluginfile.php` URL both work). The URL must use HTTPS on the configured Moodle site; other hosts
-  are rejected. `save_dir` is created if it does not exist; defaults to the current working directory.
-- `get_calendar_events(start="", end="", courseid=None, eventtype=None, eventids=None, query=None)` —
-  find calendar events by date range and optional filters.
-- `create_calendar_event(...)`, `update_calendar_event(...)`, and `delete_calendar_event(eventid)` —
-  manage Moodle calendar events. Confirm with the user before deleting an event.
+The wstoken is stored as AES-256-GCM ciphertext in `Config/wstoken.json`; the key lives in the
+OS credential store. It is reused on every start — no re-login until it is revoked or the
+Moodle password changes (then fetch the QR once more). The GUI shows token status (user,
+userid, site, number of available web-service functions) with **Verify** and **Remove**.
 
-- `import_calendar_from_url(url, courseid=None, max_events=500)` — import events from a remote
-  `.ics` URL (fetched without Moodle credentials; events that already exist with the same
-  name/start are skipped). `export_calendar_ics(start, end, courseid, save_dir, filename)` —
-  download the calendar as an RFC 5545 `.ics` file. `get_calendar_export_url(preset_what,
-  preset_time, start=None, end=None)` — an iCal subscription URL: Moodle's native export
-  URL when the site exposes the export token via web services, otherwise a URL served by
-  this MCP server itself (`http://<host>:<port>/calendar.ics`, refreshed on request at
-  most once per minute; `start`/`end` choose its range, default 90 days back through 365
-  days ahead). The native URL is built exactly like the Moodle export page does
-  (`/calendar/export_execute.php?userid=…&authtoken=…&preset_what=…&preset_time=…`, token
-  from `core_calendar_get_calendar_export_token`; `preset_time` also supports `monthnext`
-  and `custom`, the latter with `start`/`end`). Anyone with the URL can read the calendar.
+QR keys are single-use and expire after a few minutes; a rejected key surfaces as `invalidkey`
+with a redacted server message in the log.
+
+If a tool returns `{"error": ...}` containing `invalidtoken`, re-do the QR sign-in. A
+"Not authenticated" / HTTP 401 error means the cookie expired — sign in again.
+
+## Tools
+
+### Courses & files
+
+- `list_courses()` — your enrolled courses (`id` + `name`); call this first.
+- `list_course_sections(course_id)` — the sections of a course.
+- `list_section_files(course_id, section_id)` — modules/files inside one section, each with
+  `course_module_id`, `modtype`, upload metadata (`timemodified` + `_iso`, `author`,
+  `filesize`, `mimetype`); activity modules also carry an `instance` field (e.g. quiz id).
+  Modules with `modtype="folder"` are sub-folders.
+- `list_folder_files(module_id)` — files inside a folder module.
+- `download_file(module_id=…, save_dir=…, filename=…, url=…)` — save a file to disk
+  (`save_dir` is created; only HTTPS URLs on the configured Moodle host are accepted).
+  Prefer `module_id` (the numeric `course_module_id`); `url` works for folder files.
+- `read_file_text(module_id=… / url=…, max_chars=30000)` — extract readable text in memory
+  from TXT/HTML/DOC/DOCX/PPTX/XLSX/ODT/PDF; scans and images are OCR'd (300 dpi).
+- `convert_file_to_pdf(module_id=… / url=…, save_dir=…)` — DOCX & friends → PDF via
+  LibreOffice headless (docx2pdf fallback on Windows); PDFs are saved as-is.
+
+### Search & local index
 
 - `search(query, course_id=None, max_results=50, include_file_content=False, max_files=25)` —
-  full-text search across your enrolled courses: course names, course teacher names, section
-  titles/summaries, activity names/descriptions and file names. With `include_file_content=true`
-  the extracted TEXT of the course files (PDF/DOC/DOCX/PPTX/XLSX/ODT/HTML/TXT, images via OCR) is
-  searched too — fast via the local index when it is filled, otherwise up to `max_files` files
-  are downloaded and scanned directly.
+  case-insensitive full-text search across your enrolled courses: course names, section
+  titles/summaries, activity names/descriptions, file names — and with
+  `include_file_content=true` the **global content search** over the extracted text inside
+  files: it uses the local semantic index automatically (building a bounded index on first
+  use when empty, then merging keyword-BM25 and embedding-cosine hits) and only scans files
+  the index does not cover yet (bounded parallel download-scan, up to `max_files`). The
+  result's `file_content_info` reports index usage, chunk count and scanned files.
+  - Use 2–4 specific keywords: words are **AND-combined** (each must occur as a substring, so
+    `Formel` also matches `Formelsammlung`); exact-phrase matches rank higher.
+  - Results are **ranked best-first**: activity/file-name hits before course/section names,
+    descriptions and file content.
+  - The course structure is cached server-side for 5 minutes, so repeated searches and query
+    variants are effectively instant. Narrow with `course_id=…` when you know the course.
 - `build_index(course_id=None, max_files=400, force=False)` — build/update the local semantic
-  index (`Cache/index.sqlite3`) of all course file texts (chunked, hashed embeddings +
-  BM25; incremental, unchanged files are skipped). `index_status()` — counts and per-course
-  coverage. `semantic_search(query, course_id=None, top_k=10, min_score=0.05)` — meaning-based
-  search over the index (embedding cosine + BM25 blend, no external API needed).
-- `read_file_text(url, max_chars=30000, module_id=None)` — extract readable text from a Moodle
-  file in memory (TXT/HTML/DOC/DOCX/PPTX/XLSX/ODT/PDF/images). Scanned PDFs and images without a text
-  layer are OCR'd automatically (300 dpi; Tesseract engine when installed, otherwise pure-Python
-  EasyOCR — `pip install easyocr torch`, models download on first use). `convert_file_to_pdf(url, save_dir="",
-  filename="", module_id=None)` — download a file and convert it to PDF (DOCX etc. via
-  LibreOffice headless; PDFs are saved as-is).
-- `list_books(course_id=None)`, `list_book_chapters(module_id)`, `get_book_chapter(module_id,
-  chapter_id, max_chars=100000)`, `search_book(module_id, query, max_results=30)` — read Moodle
-  book activities (modtype_book): chapter list, single chapter text, full-book search.
-- `list_publications(course_id=None)`, `get_publication_files(module_id, student_name)` — read a
-  publication activity's (modtype_publication) submission files of a named student with full
-  file info (the student name is resolved to the Moodle user id first), and
-  `list_publication_submitters(module_id, max_users=100)` — who has files. Publications are
-  read-only via the wstoken: the plugin exposes no save web service, so students upload in the
-  Moodle web UI.
+  index (`Cache/index.sqlite3`): downloads course files, extracts text, splits into chunks,
+  stores hashed bag-of-words/bigram embeddings. Incremental — unchanged files are skipped.
+  `search(include_file_content=true)` builds a bounded index automatically on first use;
+  call `build_index` explicitly for full coverage of all courses.
+- `index_status()` — file/chunk counts, per-course coverage, last build, db path.
+- `semantic_search(query, course_id=None, top_k=10, min_score=0.05)` — meaning-based search
+  over the index (embedding cosine + BM25 blend; purely local, no external API/key).
 
-- `list_my_files(path="/", recursive=False)` — list files/folders in the "My files" private
-  area. `my_files_storage()` — file/folder counts and used bytes (plus quota when exposed).
-  `upload_my_file(file_path, path="/", filename="")` — upload a local file into My files
-  (draft upload, then moved into the private area; Moodle enforces the quota).
-  `remove_my_file(path)` — remove a file (confirm with the user first; stock Moodle web
-  services cannot delete private files, so this reports that and the file has to be removed
-  in the Moodle UI).
-- `profile_get(user_id=0)` — read your own profile (default) or another profile visible to your
-  Moodle account. `profile_search(query, limit=20)` — search profiles visible through Moodle's
-  user directory. Both use Moodle web services and respect its visibility permissions.
-  `profile_update(fields={...})` — update supported fields on your own profile only, using the
-  wstoken. Moodle's `core_user_update_users` requires the token's account to have the
-  `moodle/user:update` capability; Moodle enforces its supported fields and validation. Custom
-  profile fields can be passed as a `customfields` map, and `picture_file_path` uploads a new
-  profile image. `profile_update_preferences(preferences, emailstop=None)` updates only your own
-  user preferences through Moodle's dedicated web service; use `null` to remove a preference.
-  Moodle's standard token API does not expose every edit-profile control (for example, some
-  website/instant-messaging fields); those require a site-specific web service.
-- `notifications_list(query="", read="all", limit=20, offset=0)` — list your system notifications,
-  optionally filter by read status (`all`, `read`, or `unread`) and search their subject/body.
-  Text search applies to the fetched page. `notifications_mark_read(notificationid)` marks one
-  notification as read. Moodle does not expose a supported web-service function to delete system
-  notifications, so they cannot be deleted through these tools.
-- Quiz tools:
-  Preferred high-level workflow: `quiz_open(quizid=None, attemptid=None)` opens or starts
-  an attempt and returns compact questions without raw HTML. `quiz_set_answer(attemptid,
-  slot, answer)` accepts simple structures such as `{"type":"code","value":"..."}`,
-  `{"type":"text","value":"..."}`, `{"type":"number","value":42}`,
-  `{"type":"choice","value":"A"}`, `{"type":"choices","values":["A","C"]}` or
-  `{"fields":[{"name":"q1:1_answer","value":"..."}]}`.
-  `quiz_check(attemptid)` checks answers with `finishattempt=false`.
-  `quiz_feedback(attemptid)` and `quiz_review(attemptid)` return compact feedback.
-  `quiz_submit(attemptid, confirm=true)` is the explicit final submission action.
+### Assignments
 
-  Low-level tools remain available:
-  `quiz_info(quizid)` and `quiz_list_attempts(quizid)` inspect access and attempts.
-  `quiz_start_attempt(quizid)` starts a new attempt.
-  `quiz_get_attempt_access_information(quizid)`, `quiz_get_attempt_data(attemptid, page=0)`
-  and `quiz_get_attempt_summary(attemptid)` inspect and read a running attempt.
-  `quiz_get_answer_fields(attemptid, page=0)` extracts exact Moodle answer names and
-  choices from text, numeric, choice, multi-choice, dropdown, textarea, cloze,
-  CodeRunner and other HTML-form-based question types.
-  `quiz_save_attempt(quizid, attemptid, data)` saves answer fields without submitting.
-  `quiz_save_answers(quizid, attemptid, answers)` is the generic answer adapter for
-  text-based and choice-based question types.
-  `quiz_check_answer(attemptid, data)` checks/performs per-question grading with
-  `finishattempt=false`, so the overall attempt stays open.
-  `quiz_get_attempt_feedback(attemptid, page=0)` reads the current question feedback
-  while an attempt is running.
-  `quiz_get_attempt_review(attemptid, page=0)` reviews a finished attempt.
-  `quiz_finish_attempt(...)` and `quiz_submit_attempt(...)` submit for grading; both
-  call Moodle with `finishattempt=true` and require `confirm=true`.
+- `get_assignment_details(module_id)` — instructions, files, your submission status, rubric.
+- `upload_assignment_file(module_id, file_path=… / url=…, replace_existing=False,
+  submit_for_grading=False)` — upload a local file (or a link, converted to a small
+  auto-redirect HTML file) as a draft; with `submit_for_grading=true` it is also submitted.
 
-  For `quizid`, use the Moodle quiz instance id (the `instance` field from
-  `core_course_get_contents` / course listings), not the course-module `id` from the
-  `/mod/quiz/view.php?id=...` URL. Answer fields from `quiz_get_attempt_data` must be
-  passed to `quiz_save_attempt` with their exact Moodle field names.
+### Quizzes
 
-A typical workflow for the agent: `list_courses` → `list_course_sections` → `list_section_files`
-→ (optionally `list_folder_files`) → `download_file`.
+High-level workflow (preferred):
 
-Calendar tools are part of the same Streamable HTTP MCP server at `http://127.0.0.1:8765/mcp`.
-Use the existing `list_courses()` tool to find course ids. Calendar tools and assignment uploads use
-the active Moodle session cookie and Moodle's normal permission checks; they do not require a
-web-service token or manually supplied session key. Moodle's session key is fetched automatically
-for requests that require it. Uploads save a draft via the wstoken; `upload_assignment_file(..., submit_for_grading=true)`
-additionally submits the draft for grading (mod_assign_submit_for_grading). Pass `url=...`
-instead of `file_path=...` to submit a link: the server converts it automatically into a small
-HTML file that opens the URL (meta refresh + JS redirect + clickable link) and uploads that
-HTML file as the submission.
-Calendar date/time arguments require an ISO-8601 timezone offset and minute precision, for example
-`2026-11-27T14:00:00+01:00`. Calendar event repeats are weekly.
+- `quiz_open(quizid=None, attemptid=None)` — open/start an attempt, compact question view.
+- `quiz_set_answer(attemptid, slot, answer)` — e.g. `{"type":"text","value":"…"}`,
+  `{"type":"choice","value":"A"}`, `{"type":"choices","values":["A","C"]}`,
+  `{"type":"number","value":42}`, `{"type":"code","value":"…"}`, or raw
+  `{"fields":[{"name":"q1:1_answer","value":"…"}]}`.
+- `quiz_check(attemptid)`, `quiz_feedback(attemptid)`, `quiz_review(attemptid)`.
+- `quiz_submit(attemptid, confirm=true)` — final submission (requires `confirm=true`).
 
-### MCP prompts
+Low-level tools: `quiz_info`, `quiz_list_attempts`, `quiz_start_attempt`,
+`quiz_get_attempt_access_information`, `quiz_get_attempt_data(attemptid, page=0)`,
+`quiz_get_attempt_summary`, `quiz_get_answer_fields(attemptid, page=0)`,
+`quiz_save_attempt`, `quiz_save_answers`, `quiz_check_answer`,
+`quiz_get_attempt_feedback`, `quiz_get_attempt_review`, `quiz_finish_attempt`,
+`quiz_submit_attempt` (both with `confirm=true`). Use the quiz **instance id** (`instance`
+from the course listing), not the course-module id from `view.php?id=…` URLs.
 
-Besides tools, the server exposes MCP **prompts** (visible to the client via `prompts/list`, invoked
-via `prompts/get`) — pre-built workflows that steer the agent through multi-step tasks:
+### Calendar
 
-- `klausur_zusammenfassung(topic, course_id=None)` — summarizes one topic of a Moodle course for an
-  exam: searches for practice/old exams, solutions/grading rubrics, study notes/AI-assistant prompts,
-  then all documents on the topic sorted by upload date (`timemodified`), and finally assesses the
-  topic's progress in the course (what is covered early/late, gaps, open exam questions, study plan).
-  `course_id` is the numeric id from `list_courses()`; omit it to let the agent pick the course.
+- `get_calendar_events(start=None, end=None, courseid=None, eventtype=None, eventids=None,
+  query=None)` — filter by ISO-8601 range (explicit timezone offset, e.g.
+  `2026-11-27T14:00:00+01:00`), course, type or free text.
+- `create_calendar_event(name, timestart, eventtype, description="", duration_minutes=0,
+  courseid=None)`, `update_calendar_event(…)`, `delete_calendar_event(eventid)`
+  (confirm with the user first).
+- `import_calendar_from_url(url, courseid=None, max_events=500)` — import a remote `.ics`
+  (duplicates by name+start are skipped). `export_calendar_ics(start, end, courseid,
+  save_dir, filename)` — download your calendar as `.ics`.
+  `get_calendar_export_url(preset_what="all", preset_time="recentupcoming", start=None,
+  end=None)` — Moodle's native subscription URL when the site exposes the export token,
+  otherwise a URL served by this server itself.
 
-The same guidance is also part of the server-level `instructions` sent to the client on connect.
+### Messages & notifications
 
-## Notes
+- `messages_list_conversations(limit=20, offset=0)`, `messages_get(conversationid, limit=20)`.
+- `messages_send(userid, message)` — send a message (find the `userid` via `profile_search`).
+- `messages_mark_read(messageid)`, `messages_delete(conversationid, confirm=true)`.
+- `notifications_list(query="", read="all", limit=20, offset=0)` — your system
+  notifications, filterable by `read` = `all`/`read`/`unread` and searchable by text.
+  `notifications_mark_read(notificationid)`. (Moodle exposes no delete for notifications.)
 
-- The session cookie is stored in memory only and is never written to disk. The wstoken (QR login)
-  is a password equivalent: its AES-256-GCM ciphertext is stored in `Config/wstoken.json`, while
-  the encryption key is stored in the OS credential manager. It is never logged or displayed and
-  can be removed with the **Forget** button.
-- If a tool returns `{"error": ...}` with a 'Not authenticated' / HTTP 401 message, the cookie has
-  expired — paste a fresh one into the window. With wstoken sign-in, an `invalidtoken` error means
-  the token was revoked (or the password changed) — sign in via the QR code once more.
+### Profile & users
+
+- `profile_get(user_id=0)` — your own profile (default) or another visible profile.
+- `profile_search(query, limit=20)` — search the visible user directory.
+- `profile_update(fields={…}, picture_file_path="")` and
+  `profile_update_preferences(preferences, …)` — update only your own profile/preferences
+  (needs the account's `moodle/user:update` capability; Moodle validates fields).
+
+### My files (private area)
+
+- `list_my_files(path="/", recursive=False)`, `my_files_storage()`,
+  `upload_my_file(file_path, path="/", filename="")`, `remove_my_file(path)`.
+
+### Books, forums, wikis, chats, publications
+
+- Books: `list_books(course_id=None)`, `list_book_chapters(module_id)`,
+  `get_book_chapter(module_id, chapter_id, max_chars=100000)`,
+  `search_book(module_id, query, max_results=30)`.
+- Forums: `forum_info`, `forum_list_discussions`, `forum_get_posts`, `forum_get_post`,
+  `forum_add_discussion`, `forum_reply(postid, subject, message)`, `forum_update_post`,
+  `forum_delete_own_post`.
+- Wikis: `wiki_list_pages`, `wiki_get_page`, `wiki_new_page`,
+  `wiki_edit_page(pageid, content, section="")`.
+- Chats: `chat_login(chatid)` → `chat_send(chatid, sid, message)`,
+  `chat_get_messages(chatid, sid)`, `chat_get_sessions`, `chat_logout`.
+- Publications (read-only via wstoken): `list_publications(course_id=None)`,
+  `get_publication_files(module_id, student_name)`,
+  `list_publication_submitters(module_id, max_users=100)`.
+
+### Self-update
+
+- `check_update()` — compare the running version with the latest GitHub release.
+- `install_update(confirm=true)` — download and install it (source checkout: git/zip update +
+  self-restart; frozen builds: swap in the new binary and restart).
+
+## MCP prompts
+
+Besides tools, the server exposes reusable workflow prompts (`prompts/list`, `prompts/get`):
+
+- `klausur_zusammenfassung(topic, course_id=None)` — exam-prep workflow for one course topic:
+  finds practice/old exams, solutions/rubrics and study notes via `search`, inspects quizzes,
+  collects all topic documents sorted by upload date, and ends with a structured summary,
+  an assessment of topic coverage in the course, and a study plan. Omit `course_id` to let
+  the agent pick it from `list_courses()`.
+
+The same guidance is sent as server-level `instructions` on connect.
+
+## Configuration & data files
+
+Created next to the source/executable on first start (both git-ignored):
+
+- `Config/settings.json` — port (8765–8775), auto-start, network-access toggle, theme,
+  auto-update-check.
+- `Config/wstoken.json` — the encrypted web-service token.
+- `Cache/` — the search index (`index.sqlite3`), OCR models, temporary files.
+
+The **network-access toggle** is off by default: the server binds `127.0.0.1` only. Enable it
+to expose the endpoint on your LAN (`0.0.0.0`) — only do this on a trusted network, the
+endpoint carries your full Moodle access.
+
+## Security notes
+
+- The session cookie lives in memory only. The wstoken is encrypted at rest (AES-256-GCM) with
+  its key in the OS credential store; tokens are never logged or displayed and can be removed
+  from the GUI.
+- File downloads are restricted to HTTPS URLs on the configured Moodle host — the session
+  cookie/token is never sent anywhere else.
+- Destructive tools require an explicit `confirm=true` (`messages_delete`,
+  `delete_calendar_event`, `quiz_submit`, `quiz_finish_attempt`, `install_update`, …).
+- Everything runs through Moodle's own web services and permission checks — the server cannot
+  do anything your account could not do in the browser UI.
+
+## Project layout
+
+```
+moodle_mcp_server.py     entry point (python moodle_mcp_server.py / python -m moodle_mcp)
+moodle_mcp/
+  server.py              Tkinter GUI + MCP server wiring, server instructions
+  core.py                auth (cookie, QR login), wstoken REST layer, search, file text extraction
+  index.py               local semantic index (SQLite: files + chunks + embeddings)
+  tools/                 MCP tool registrations (courses, files, quiz, calendar, messages, …)
+  prompts.py             MCP prompt templates
+  settings.py            persisted app settings (Config/settings.json)
+  paths.py               project-relative paths (Config/, Cache/)
+  state.py               runtime state, logging, validation helpers
+  crypto.py              wstoken encryption (AES-256-GCM, OS-protected key)
+  updater.py             GitHub release check/install
+tests/                   unittest suite (python -m unittest discover -s tests)
+.github/workflows/       release build (Windows exe, macOS dmg)
+```
+
+## Development
+
+```bash
+python -m unittest discover -s tests     # run the test suite
+python moodle_mcp_server.py              # run with GUI
+```
+
+`LLM.md` documents the session/sesskey/QR-login handling in detail for agent-facing docs.
