@@ -101,7 +101,10 @@ def _register_course_tools(server) -> None:
         download_file / read_file_text — preferred over the 'url', which also
         works. Modules with modtype='folder' (marked "is_folder": true) are
         themselves sub-folders: pass their 'course_module_id' to list_folder_files
-        to see the files inside them."""
+        to see the files inside them. Activity modules (e.g. modtype='quiz' or
+        'chat') may include an 'instance' field: that is the activity's instance
+        id (quiz id, chat id, …) used by the corresponding activity tools such
+        as quiz_info or chat_login — pass that, not the course_module_id."""
         try:
             course_id = _positive_integer(course_id, "course_id")
             section_id = _positive_integer(section_id, "section_id")

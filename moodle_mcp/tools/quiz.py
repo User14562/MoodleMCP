@@ -280,7 +280,12 @@ def _register_quiz_tools(server) -> None:
     @server.tool()
     @_logged_tool("quiz_info")
     def quiz_info(quizid: int) -> str:
-        """Get quiz access information and best grade for the current user."""
+        """Get quiz access information and best grade for the current user.
+
+        Arguments:
+            quizid: the quiz instance id — the 'instance' field of a module with
+                    modtype='quiz' in list_section_files (NOT the
+                    course_module_id)."""
         try:
             access = moodle_ws("mod_quiz_get_quiz_access_information", quizid=quizid)
             best = moodle_ws("mod_quiz_get_user_best_grade", quizid=quizid)

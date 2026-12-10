@@ -86,7 +86,9 @@ the connected AI agent:
 - `list_section_files(course_id, section_id)` — list the files inside one section. Modules with
   `modtype="folder"` are sub-folders. Each file entry includes the upload metadata from Moodle:
   `timecreated`/`timemodified` (unix epoch and `*_iso` ISO-8601 UTC), `author`/`uploaded_by`
-  (who uploaded the file), `filesize` and `mimetype`.
+  (who uploaded the file), `filesize` and `mimetype`. Activity modules (e.g. `modtype="quiz"` or
+  `"chat"`) may include an `instance` field — the activity's instance id (quiz id, chat id, …)
+  used by the corresponding activity tools such as `quiz_info` or `chat_login`.
 - `list_folder_files(module_id)` — list the files inside a sub-folder (pass the `course_module_id`
   from `list_section_files`), likewise with `timemodified`/`author`/`uploaded_by` per file.
 - `get_assignment_details(module_id)` — assignment instructions, files (with upload metadata),

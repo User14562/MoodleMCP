@@ -1211,6 +1211,14 @@ def _ws_module_entry(module: dict) -> dict:
         "course_module_id": str(module.get("id") or ""),
         "is_folder": modname == "folder",
     }
+    # Expose the activity's instance id (the id in the mod_* database table)
+    # when the web service provides it, so tools like quiz_info / chat_login
+    # can use it directly instead of the course-module id.
+    for key in ("instance", "instanceid"):
+        value = module.get(key)
+        if value is not None and str(value).strip():
+            entry["instance"] = str(value)
+            break
     contents = [
         item for item in module.get("contents") or []
         if isinstance(item, dict) and item.get("fileurl")
