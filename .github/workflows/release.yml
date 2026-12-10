@@ -135,6 +135,23 @@ jobs:
           test -f release-assets/MoodleMCP.exe
           test -f release-assets/MoodleMCP-macos.dmg
           test -f release-assets/MoodleMCP-linux
+      - name: Build changelog from commits since the last release
+        run: |
+          # actions/checkout fetches tags by default; find the previous tag
+          # reachable from this release tag.
+          PREV_TAG=$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)
+          if [ -n "$PREV_TAG" ]; then
+            RANGE="$PREV_TAG..$GITHUB_REF_NAME"
+          else
+            RANGE="$GITHUB_REF_NAME"
+          fi
+          {
+            echo "## What's changed"
+            echo
+            git log --no-merges --pretty=format:'- %s (%h)' "$RANGE"
+            echo
+          } > release-assets/CHANGELOG.md
+          cat release-assets/CHANGELOG.md
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -145,5 +162,5 @@ jobs:
             echo "Release $GITHUB_REF_NAME already exists; uploading assets with --clobber."
             gh release upload "$GITHUB_REF_NAME" "${ASSETS[@]}" --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$GITHUB_REF_NAME" "${ASSETS[@]}" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+            gh release create "$GITHUB_REF_NAME" "${ASSETS[@]}" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes-file release-assets/CHANGELOG.md
           fi
