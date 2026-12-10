@@ -129,7 +129,7 @@ def _register_course_tools(server) -> None:
         Searches course names, section titles and summaries, activity names and
         descriptions, and file names inside course activities/folders of your
         enrolled courses. With include_file_content=true it also searches the
-        TEXT INSIDE the files (PDF, DOCX, PPTX, XLSX, ODT, HTML, TXT, … — text is
+        TEXT INSIDE the files (PDF, DOC, DOCX, PPTX, XLSX, ODT, HTML, TXT, … — text is
         extracted on the fly): fast via the local index (build_index) when it is
         filled, otherwise by downloading and scanning up to max_files files.
 

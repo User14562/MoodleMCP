@@ -105,7 +105,7 @@ class MCPServerThread(threading.Thread):
                     "it does not exist). Only for files listed by list_folder_files, pass "
                     "url=... with the file's 'url' instead.\n"
                     "4. Use read_file_text(module_id=...) (or url=... for folder files) "
-                    "for supported text extraction (TXT/HTML/DOCX/PPTX/XLSX/ODT/PDF/images "
+                    "for supported text extraction (TXT/HTML/DOC/DOCX/PPTX/XLSX/ODT/PDF/images "
                     "via OCR), convert_file_to_pdf(module_id=..., save_dir=...) to save a "
                     "DOCX etc. as PDF, and "
                     "get_assignment_details(module_id=...) for assignment instructions, "

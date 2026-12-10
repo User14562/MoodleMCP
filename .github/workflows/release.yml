@@ -138,4 +138,12 @@ jobs:
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" release-assets/MoodleMCP.exe release-assets/MoodleMCP-macos.dmg release-assets/MoodleMCP-linux --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+        run: |
+          ASSETS=(release-assets/MoodleMCP.exe release-assets/MoodleMCP-macos.dmg release-assets/MoodleMCP-linux)
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # Re-pushed tag: the release already exists — just (re)upload assets.
+            echo "Release $GITHUB_REF_NAME already exists; uploading assets with --clobber."
+            gh release upload "$GITHUB_REF_NAME" "${ASSETS[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$GITHUB_REF_NAME" "${ASSETS[@]}" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+          fi

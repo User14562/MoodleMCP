@@ -22,7 +22,7 @@ def _register_index_tools(server) -> None:
                          force: bool = False) -> str:
         """Build/update the local semantic index of your course files.
 
-        Downloads the files of your courses (text is extracted from PDF, DOCX,
+        Downloads the files of your courses (text is extracted from PDF, DOC, DOCX,
         PPTX, XLSX, ODT, HTML, TXT, images via OCR, …), splits the text into
         chunks and stores hashed embeddings + full text in a local SQLite index
         (Cache/index.sqlite3). The index is what makes search() with

@@ -123,7 +123,7 @@ the connected AI agent:
 - `search(query, course_id=None, max_results=50, include_file_content=False, max_files=25)` —
   full-text search across your enrolled courses: course names, course teacher names, section
   titles/summaries, activity names/descriptions and file names. With `include_file_content=true`
-  the extracted TEXT of the course files (PDF/DOCX/PPTX/XLSX/ODT/HTML/TXT, images via OCR) is
+  the extracted TEXT of the course files (PDF/DOC/DOCX/PPTX/XLSX/ODT/HTML/TXT, images via OCR) is
   searched too — fast via the local index when it is filled, otherwise up to `max_files` files
   are downloaded and scanned directly.
 - `build_index(course_id=None, max_files=400, force=False)` — build/update the local semantic
@@ -132,7 +132,7 @@ the connected AI agent:
   coverage. `semantic_search(query, course_id=None, top_k=10, min_score=0.05)` — meaning-based
   search over the index (embedding cosine + BM25 blend, no external API needed).
 - `read_file_text(url, max_chars=30000, module_id=None)` — extract readable text from a Moodle
-  file in memory (TXT/HTML/DOCX/PPTX/XLSX/ODT/PDF/images). Scanned PDFs and images without a text
+  file in memory (TXT/HTML/DOC/DOCX/PPTX/XLSX/ODT/PDF/images). Scanned PDFs and images without a text
   layer are OCR'd automatically (300 dpi; Tesseract engine when installed, otherwise pure-Python
   EasyOCR — `pip install easyocr torch`, models download on first use). `convert_file_to_pdf(url, save_dir="",
   filename="", module_id=None)` — download a file and convert it to PDF (DOCX etc. via

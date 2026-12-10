@@ -115,7 +115,7 @@ def _register_file_tools(server) -> None:
                      the configured Moodle site).
             max_chars: maximum number of characters returned (1-100000).
 
-        Supports text, CSV, JSON, HTML, DOCX, PPTX, XLSX and ODT. PDFs are read
+        Supports text, CSV, JSON, HTML, DOC, DOCX, PPTX, XLSX and ODT. PDFs are read
         with pypdf; scanned PDFs without a text layer are OCR'd automatically
         at 300 dpi (needs pymupdf; OCR via the Tesseract engine when installed,
         otherwise via pure-Python EasyOCR — 'pip install easyocr torch', models

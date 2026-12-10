@@ -329,6 +329,84 @@ def _pdf_ocr_text(content: bytes) -> str:
     return "\n".join(_ocr_image(image) for image in images)
 
 
+def _doc_text(content: bytes) -> str:
+    """Extract text from a legacy binary .doc file (Word 6/95/97-2003, OLE2).
+
+    Reads the WordDocument stream, follows the CLX piece table in the table
+    stream (so fast-saved and multi-piece documents are read correctly) and
+    decodes each piece as UTF-16LE or CP1252 according to its fCompressed
+    flag.  Requires olefile (``pip install olefile``).
+    """
+    try:
+        import olefile
+    except ImportError as exc:
+        raise RuntimeError(
+            "Text extraction for .doc requires olefile. Install it with: pip install olefile"
+        ) from exc
+    if not olefile.isOleFile(BytesIO(content)):
+        raise ValueError("The .doc document is corrupt or unreadable.")
+    with olefile.OleFileIO(BytesIO(content)) as ole:
+        word = ole.openstream("WordDocument").read()
+        flags = int.from_bytes(word[0x0A:0x0C], "little")
+        if flags & 0x0100:
+            raise ValueError("The .doc document is encrypted (password-protected).")
+        table_name = "1Table" if flags & 0x0200 else "0Table"
+        table = ole.openstream(table_name).read() if ole.exists(table_name) else b""
+    if len(word) < 0x200:
+        raise ValueError("The .doc document is corrupt or unreadable.")
+
+    pieces: list[tuple[int, int, bool]] = []  # (char_count, byte_offset, compressed)
+    n_fib = int.from_bytes(word[0x02:0x04], "little")
+    if n_fib < 0x00C1:
+        # Word 6/95: a single piece between fcMin (0x18) and fcMac (0x1C).
+        fc_min = int.from_bytes(word[0x18:0x1C], "little")
+        fc_mac = int.from_bytes(word[0x1C:0x20], "little")
+        pieces.append((max(fc_mac - fc_min, 0), fc_min, not (flags & 0x0200)))
+    else:
+        # Word 97+: the CLX piece table lives at fcClx (FIB offset 0x1A2, pair
+        # index 33 of the FibRgFcLcb97 block) in the table stream.
+        fc_clx = int.from_bytes(word[0x1A2:0x1A6], "little")
+        lcb_clx = int.from_bytes(word[0x1A6:0x1AA], "little")
+        if lcb_clx > 0 and fc_clx + lcb_clx <= len(table):
+            clx = table[fc_clx:fc_clx + lcb_clx]
+            pos = 0
+            while pos < len(clx) and clx[pos] == 0x01:  # skip Prc entries
+                pos += 3 + int.from_bytes(clx[pos + 1:pos + 3], "little")
+            if pos < len(clx) and clx[pos] == 0x02:  # PlcPcd
+                pos += 1
+                n_pcd = (len(clx) - pos - 4) // 12
+                if n_pcd >= 1:
+                    cps = [int.from_bytes(clx[pos + 4 * i:pos + 4 * i + 4], "little")
+                           for i in range(n_pcd + 1)]
+                    pcd_base = pos + 4 * (n_pcd + 1)
+                    for i in range(n_pcd):
+                        fc = int.from_bytes(
+                            clx[pcd_base + 8 * i + 2:pcd_base + 8 * i + 6], "little")
+                        compressed = bool(fc & 0x40000000)
+                        offset = fc & 0x3FFFFFFF
+                        if compressed:
+                            offset //= 2  # 8-bit text: the real offset is fc/2
+                        pieces.append((max(cps[i + 1] - cps[i], 0), offset, compressed))
+    if not pieces:
+        raise ValueError("The .doc document is corrupt or unreadable.")
+
+    parts = []
+    for char_count, offset, compressed in pieces:
+        if compressed:
+            raw = word[offset:offset + char_count]
+            parts.append(raw.decode("cp1252", errors="replace"))
+        else:
+            raw = word[offset:offset + char_count * 2]
+            parts.append(raw.decode("utf-16-le", errors="replace"))
+    text = "".join(parts)
+    # Map Word control characters to readable breaks; drop the rest.
+    text = (text.replace("\x0d", "\n").replace("\x0b", "\n").replace("\x0c", "\n")
+                .replace("\x07", "\t").replace("\x1e", "-").replace("\x1f", ""))
+    text = re.sub(r"[\x00-\x08\x0e-\x1d\x1f]", "", text)
+    lines = [line.strip() for line in text.split("\n")]
+    return "\n".join(line for line in lines if line)
+
+
 def extract_file_text(content: bytes, filename: str) -> str:
     """Extract text from common document formats without writing the file to disk."""
     extension = os.path.splitext(filename.lower())[1]
@@ -353,6 +431,8 @@ def extract_file_text(content: bytes, filename: str) -> str:
         except ImportError as exc:
             raise RuntimeError("Image OCR requires Pillow: pip install Pillow") from exc
         return _ocr_image(Image.open(BytesIO(content)))
+    if extension == ".doc":
+        return _doc_text(content)
 
     xml_text = []
     try:
