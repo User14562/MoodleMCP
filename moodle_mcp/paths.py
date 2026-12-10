@@ -53,7 +53,12 @@ def _prepare_playwright_browsers() -> Path:
         if archive.is_file() and not PLAYWRIGHT_BROWSERS_DIR.is_dir():
             CACHE_DIR.mkdir(parents=True, exist_ok=True)
             with tarfile.open(archive, "r:gz") as browser_archive:
-                browser_archive.extractall(CACHE_DIR)
+                # filter='data' (Python >= 3.12) blocks absolute paths and
+                # '..' components, preventing TarSlip writes outside CACHE_DIR.
+                try:
+                    browser_archive.extractall(CACHE_DIR, filter="data")
+                except TypeError:  # Python < 3.12 has no filter parameter
+                    browser_archive.extractall(CACHE_DIR)
         return PLAYWRIGHT_BROWSERS_DIR
 
     if _BUNDLE_DIR:

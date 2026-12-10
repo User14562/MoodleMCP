@@ -148,7 +148,9 @@ jobs:
           {
             echo "## What's changed"
             echo
-            git log --no-merges --pretty=format:'- %s (%h)' "$RANGE"
+            # %s subject + %b body so 'fixes #N' references in commit bodies
+            # are surfaced in the release notes (see AGENTS.md).
+            git log --no-merges --pretty=format:'- %s (%h)%b' "$RANGE"
             echo
           } > release-assets/CHANGELOG.md
           cat release-assets/CHANGELOG.md
