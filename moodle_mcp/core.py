@@ -2523,7 +2523,10 @@ def _ws_publication_files(module_id: int, userid: int) -> dict:
             files.append({
                 "name": name,
                 "path": str(item.get("filepath") or "/") + name,
-                "url": _ws_add_token(str(raw_url)) if raw_url else None,
+                # No token in the returned URL — the wstoken is injected only
+                # at download time (_ws_download_bytes), so the secret never
+                # leaks into tool results / LLM context (fixes #19).
+                "url": _same_origin_url(str(raw_url)) if raw_url else None,
                 "size_bytes": int(item.get("filesize") or 0),
                 "mimetype": item.get("mimetype") or None,
                 "modified": _iso_from_timestamp(timemodified)
@@ -2691,7 +2694,10 @@ def _ws_private_file_entries(dir_path: str) -> list[dict]:
             "modified": (_iso_from_timestamp(timemodified)
                          if timemodified is not None else None),
             "mimetype": item.get("mimetype") or None,
-            "url": (_ws_add_token(str(file_url))
+            # No token in the returned URL — the wstoken is injected only at
+            # download time (_ws_download_bytes), so the secret never leaks
+            # into tool results / LLM context (fixes #19).
+            "url": (_same_origin_url(str(file_url))
                     if file_url and not is_dir else None),
         })
     return entries
