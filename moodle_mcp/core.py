@@ -3017,15 +3017,16 @@ def _ical_fold(line: str) -> list[str]:
     if len(encoded) <= 75:
         return [line]
     out = []
-    first = True
-    while encoded:
-        limit = 75 if first else 74
-        chunk = encoded[:limit]
-        while chunk and (chunk[-1] & 0xC0) == 0x80:
-            chunk = chunk[:-1]
-        out.append(("" if first else " ") + chunk.decode("utf-8"))
-        encoded = encoded[len(chunk):]
-        first = False
+    start = 0
+    while start < len(encoded):
+        prefix = " " if start else ""
+        end = min(start + 75 - len(prefix), len(encoded))
+        # A continuation byte at the start of the next line means the
+        # character straddles the fold. Move the whole character across.
+        while end < len(encoded) and (encoded[end] & 0xC0) == 0x80:
+            end -= 1
+        out.append(prefix + encoded[start:end].decode("utf-8"))
+        start = end
     return out
 
 
