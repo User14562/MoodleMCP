@@ -1477,7 +1477,14 @@ def _ws_add_token(url: str) -> str:
         if key not in ("token", "wstoken")
     ]
     query.append(("token", State.wstoken))
-    return parsed._replace(query=urlencode(query)).geturl()
+    # A wstoken only authorizes the web-service file endpoint: the regular
+    # /pluginfile.php ignores the token parameter and would serve the login
+    # page instead of the file, so route token downloads through
+    # /webservice/pluginfile.php.
+    path = parsed.path
+    if "/pluginfile.php/" in path and "/webservice/pluginfile.php/" not in path:
+        path = path.replace("/pluginfile.php/", "/webservice/pluginfile.php/", 1)
+    return parsed._replace(path=path, query=urlencode(query)).geturl()
 
 
 def _ws_download_bytes(url: str = "", module_id: int | None = None,
@@ -2684,7 +2691,9 @@ def _ws_private_file_entries(dir_path: str) -> list[dict]:
         if not name:
             continue
         is_dir = bool(item.get("isdir"))
-        file_url = item.get("fileurl")
+        # core_files_get_files returns the download URL in "url"; accept the
+        # "fileurl" spelling too so the code works across Moodle versions.
+        file_url = item.get("url") or item.get("fileurl")
         timemodified = item.get("timemodified")
         entries.append({
             "name": name,
