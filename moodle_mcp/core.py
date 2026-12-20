@@ -3030,9 +3030,13 @@ def _ical_fold(line: str) -> list[str]:
     while encoded:
         limit = 75 if first else 74
         chunk = encoded[:limit]
-        while chunk and (chunk[-1] & 0xC0) == 0x80:
-            chunk = chunk[:-1]
-        out.append(("" if first else " ") + chunk.decode("utf-8"))
+        while chunk:
+            try:
+                text = chunk.decode("utf-8")
+                break
+            except UnicodeDecodeError:
+                chunk = chunk[:-1]
+        out.append(("" if first else " ") + text)
         encoded = encoded[len(chunk):]
         first = False
     return out
